@@ -77,7 +77,7 @@ class CreateContainerResponse(BaseModel):
     service_id: str = Field(description="云端沙箱 ID")
     type: str = Field(
         default="testagent_cloud",
-        description="云端沙箱类型：testagent_cloud / testagent_cloud_chrome / autotest_cloud / evaluation_cloud"
+        description="云端沙箱类型：testagent_cloud / testagent_cloud_chrome / autotest_cloud"
     )
     novnc_url: str | None = Field(
         default=None,

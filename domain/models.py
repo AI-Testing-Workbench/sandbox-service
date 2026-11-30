@@ -53,13 +53,11 @@ class ContainerType(str, Enum):
     - `testagent_cloud`：开发/联调云端沙箱（仅 SSH）。
     - `testagent_cloud_chrome`：TestAgent Chrome/VNC 类型。
     - `autotest_cloud`：自动化跑批类型（额外启用 Chrome/VNC）。
-    - `evaluation_cloud`：评估类型（仅 SSH）。
     """
 
     TESTAGENT_CLOUD = "testagent_cloud"
     TESTAGENT_CLOUD_CHROME = "testagent_cloud_chrome"
     AUTOTEST_CLOUD = "autotest_cloud"
-    EVALUATION_CLOUD = "evaluation_cloud"
 
     @property
     def supports_chrome_vnc(self) -> bool:

@@ -603,7 +603,7 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
       `PIP_INDEX_URL` / `NPM_CONFIG_REGISTRY` 代理源；CPU / 内存可选覆盖默认资源限制。
       OpenSandbox metadata 额外注入 `testagent-cloud=true`（来源识别）与
       `container-type=<type>`、`testagent-cloud-type=<type>`（类型识别）。
-    - 类型：`testagent_cloud` 与 `evaluation_cloud` 只起 SSH；
+    - 类型：`testagent_cloud` 只起 SSH；
       `testagent_cloud_chrome` 与 `autotest_cloud` 额外注入
       `TESTAGENT_ENABLE_CHROME=1` 并提供 noVNC endpoint。TestAgent 两种类型共用默认镜像。
     """

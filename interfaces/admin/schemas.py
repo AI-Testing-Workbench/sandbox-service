@@ -63,7 +63,7 @@ class SetDefaultImageRequest(ImageReferenceRequest):
 
     type: ContainerType = Field(
         default=ContainerType.TESTAGENT_CLOUD,
-        description="云端沙箱类型：testagent_cloud / testagent_cloud_chrome / autotest_cloud / evaluation_cloud",
+        description="云端沙箱类型：testagent_cloud / testagent_cloud_chrome / autotest_cloud",
     )
 
 
@@ -93,7 +93,7 @@ class DefaultImageResponse(BaseModel):
     full_name: Optional[str] = Field(default=None, description="当前的默认镜像，未设置时为空")
     type: str = Field(
         default=ContainerType.TESTAGENT_CLOUD.value,
-        description="云端沙箱类型：testagent_cloud / testagent_cloud_chrome / autotest_cloud / evaluation_cloud",
+        description="云端沙箱类型：testagent_cloud / testagent_cloud_chrome / autotest_cloud",
     )
 
 
@@ -202,7 +202,7 @@ class AdminCreateContainerResponse(BaseModel):
     service_id: str = Field(description="云端沙箱 服务 ID")
     type: str = Field(
         default=ContainerType.TESTAGENT_CLOUD.value,
-        description="云端沙箱类型：testagent_cloud / testagent_cloud_chrome / autotest_cloud / evaluation_cloud",
+        description="云端沙箱类型：testagent_cloud / testagent_cloud_chrome / autotest_cloud",
     )
     novnc_url: Optional[str] = Field(
         default=None,

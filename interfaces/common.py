@@ -67,8 +67,8 @@ class ContainerCreateRequestBase(BaseModel):
     type: ContainerType = Field(
         default=ContainerType.TESTAGENT_CLOUD,
         description=(
-            "云端沙箱类型：testagent_cloud、testagent_cloud_chrome、autotest_cloud、"
-            "evaluation_cloud。testagent_cloud_chrome 与 testagent_cloud 共用默认镜像；"
+            "云端沙箱类型：testagent_cloud、testagent_cloud_chrome、autotest_cloud。"
+            "testagent_cloud_chrome 与 testagent_cloud 共用默认镜像；"
             "testagent_cloud_chrome 和 autotest_cloud 启用 Chrome/VNC。"
         ),
     )
@@ -100,7 +100,7 @@ class ContainerRuntimeResponse(BaseModel):
     service_id: str = Field(description="云端沙箱 ID")
     type: str = Field(
         default=ContainerType.TESTAGENT_CLOUD.value,
-        description="云端沙箱类型：testagent_cloud / testagent_cloud_chrome / autotest_cloud / evaluation_cloud",
+        description="云端沙箱类型：testagent_cloud / testagent_cloud_chrome / autotest_cloud",
     )
     novnc_url: Optional[str] = Field(
         default=None,
