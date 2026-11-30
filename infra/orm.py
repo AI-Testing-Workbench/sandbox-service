@@ -59,7 +59,6 @@ class Container(Base):
     gitee_repository: Mapped[str] = mapped_column(String(128))
     gitee_branch: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     gitee_url: Mapped[str] = mapped_column(String(512), default="")
-    api_token: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
     authorize_general_account: Mapped[bool] = mapped_column(Boolean)
     git_fin_status: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     auto_test_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -76,6 +75,7 @@ class Container(Base):
     )
     deleted_at: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     stop_at: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    api_token: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
     file_share_key: Mapped[str] = mapped_column(
         Text,
         nullable=False,
