@@ -47,33 +47,7 @@ router = APIRouter(
 )
 
 
-@router.get(
-    "/renew",
-    response_model=RenewSettingsResponse,
-    responses=api_responses("成功", 200),
-)
-async def get_renew_configuration() -> RenewSettingsResponse:
-    renew_time, renew_max = await container_service.get_renew_settings()
-    return RenewSettingsResponse(renew_time=renew_time, renew_max=renew_max)
-
-
-@router.post(
-    "/renew",
-    response_model=RenewSettingsResponse,
-    status_code=200,
-    responses=api_responses("成功", 200),
-)
-async def set_renew_configuration(
-    request: RenewSettingsRequest,
-) -> RenewSettingsResponse:
-    renew_time, renew_max = await container_service.set_renew_settings(
-        request.renew_time,
-        request.renew_max,
-    )
-    return RenewSettingsResponse(renew_time=renew_time, renew_max=renew_max)
-
-
-# 管理端容器接口顺序：增加、批量获取、单项获取、日志、Start、Stop、Restart、删除、永久删除、Expiration、恢复
+# 管理端容器接口顺序：创建、批量获取、limit 查询/设置、续期查询/设置、孤儿操作、单项与生命周期操作。
 @router.post(
     "",
     response_model=AdminCreateContainerResponse,
@@ -172,6 +146,32 @@ async def set_container_limit(request: ContainerLimitRequest) -> ContainerLimitR
             delete_failed_container=delete_failed_container,
         )
     )
+
+
+@router.get(
+    "/renew",
+    response_model=RenewSettingsResponse,
+    responses=api_responses("成功", 200),
+)
+async def get_renew_configuration() -> RenewSettingsResponse:
+    renew_time, renew_max = await container_service.get_renew_settings()
+    return RenewSettingsResponse(renew_time=renew_time, renew_max=renew_max)
+
+
+@router.post(
+    "/renew",
+    response_model=RenewSettingsResponse,
+    status_code=200,
+    responses=api_responses("成功", 200),
+)
+async def set_renew_configuration(
+    request: RenewSettingsRequest,
+) -> RenewSettingsResponse:
+    renew_time, renew_max = await container_service.set_renew_settings(
+        request.renew_time,
+        request.renew_max,
+    )
+    return RenewSettingsResponse(renew_time=renew_time, renew_max=renew_max)
 
 
 # 静态孤儿容器路径必须声明在动态 service_id 路径之前。

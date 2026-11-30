@@ -59,23 +59,6 @@ def _to_status_response(view: container.ContainerStatusView) -> ContainerStatusR
     )
 
 
-@router.get(
-    "/{service_id}/sessions/count",
-    response_model=SessionCountResponse,
-    responses=api_responses("成功", 200, 404, 502),
-)
-async def count_sessions(service_id: str) -> SessionCountResponse:
-    """查询指定云端服务的会话状态计数。"""
-    counts = await get_session_counts(service_id)
-    return SessionCountResponse(
-        total=counts.total,
-        idle=counts.idle,
-        busy=counts.busy,
-        retry=counts.retry,
-        unknown=counts.unknown,
-    )
-
-
 @router.post(
     "",
     response_model=CreateContainerResponse,
@@ -207,3 +190,20 @@ async def get_container_status(service_id: str) -> ContainerStatusResponse:
 
 
 register_container_action_routes(router, operation_id_prefix="user")
+
+
+@router.get(
+    "/{service_id}/sessions/count",
+    response_model=SessionCountResponse,
+    responses=api_responses("成功", 200, 404, 502),
+)
+async def count_sessions(service_id: str) -> SessionCountResponse:
+    """查询指定云端服务的会话状态计数。"""
+    counts = await get_session_counts(service_id)
+    return SessionCountResponse(
+        total=counts.total,
+        idle=counts.idle,
+        busy=counts.busy,
+        retry=counts.retry,
+        unknown=counts.unknown,
+    )
