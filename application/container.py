@@ -86,7 +86,7 @@ from infra.opensandbox.client import (
 from infra.opensandbox.types import (
     SandboxEndpoint,
     SandboxMetrics,
-    SandboxStatus,
+    SandboxRuntimeSnapshot,
     SandboxVolume,
 )
 from infra.filebrowser import (
@@ -117,7 +117,10 @@ __all__ = [
     "AdminContainerView",
     "ContainerLimitView",
     "AdminStateView",
+    "NOVNC_PORT",
+    "build_novnc_url",
     "get_status",
+    "fetch_runtime_snapshot",
     "get_container_logs",
     "create_container",
     "replace_container",
@@ -164,11 +167,11 @@ _TESTAGENT_CLOUD_TYPE_METADATA_KEY = "testagent-cloud-type"
 _CONTAINER_START_WAIT_TIMEOUT_SECONDS = 120.0
 _CONTAINER_START_POLL_INTERVAL_SECONDS = 0.25
 #: 镜像内 noVNC/websockify 监听端口（tscode-server 镜像内固定 6080）
-_NOVNC_PORT = 6080
+NOVNC_PORT = 6080
 
 
 # noinspection HttpUrlsUsage
-def _build_novnc_url(endpoint: Optional[str]) -> Optional[str]:
+def build_novnc_url(endpoint: Optional[str]) -> Optional[str]:
     """由容器内 noVNC(6080) 的 endpoint 构造简洁的浏览器访问地址。
 
     `endpoint` 是 OpenSandbox 对容器内 6080 端口的解析结果：
@@ -226,13 +229,89 @@ async def _novnc_url(container_id: str, container_type_value: str) -> Optional[s
         return None
     # noinspection broad-exception
     try:
-        ep = await get_opensandbox_client().get_endpoint(container_id, _NOVNC_PORT)
+        ep = await get_opensandbox_client().get_endpoint(container_id, NOVNC_PORT)
     except Exception:
         return None
     endpoint = getattr(ep, "endpoint", None)
     if not endpoint:
         return None
-    return _build_novnc_url(endpoint)
+    return build_novnc_url(endpoint)
+
+
+async def fetch_runtime_snapshot(
+    container_id: str,
+    container_type_value: str,
+    *,
+    include_metrics: bool = False,
+) -> SandboxRuntimeSnapshot:
+    """通过单次适配器快照获取状态及运行时字段。"""
+    client = get_opensandbox_client()
+    try:
+        supports_chrome_vnc = ContainerType(container_type_value).supports_chrome_vnc
+    except ValueError:
+        supports_chrome_vnc = False
+    endpoint_ports = [Constants.CONTAINER_SSH_PORT.value]
+    if supports_chrome_vnc:
+        endpoint_ports.append(NOVNC_PORT)
+    running_only_endpoint_ports = [Constants.CONTAINER_TSCODE_API_PORT.value]
+
+    get_snapshot = getattr(client, "get_runtime_snapshot", None)
+    if callable(get_snapshot):
+        get_snapshot_call = cast(
+            Callable[..., Awaitable[SandboxRuntimeSnapshot]],
+            get_snapshot,
+        )
+        return await get_snapshot_call(
+            container_id,
+            tuple(endpoint_ports),
+            tuple(running_only_endpoint_ports),
+            include_metrics=include_metrics,
+        )
+
+    status = await client.get_status(container_id)
+    endpoints: dict[int, SandboxEndpoint] = {}
+    endpoint_errors: dict[int, Exception] = {}
+    ports = list(endpoint_ports)
+    if map_runtime_state(status.state) is ContainerStatus.RUNNING:
+        ports.extend(
+            port for port in running_only_endpoint_ports if port not in ports
+        )
+    get_endpoint = getattr(client, "get_endpoint", None)
+    if callable(get_endpoint):
+        get_endpoint_call = cast(
+            Callable[[str, int], Awaitable[SandboxEndpoint]],
+            get_endpoint,
+        )
+        for port in ports:
+            try:
+                endpoints[port] = await get_endpoint_call(container_id, port)
+            except Exception as exc:  # noqa: BLE001 Preserve per-endpoint semantics.
+                endpoint_errors[port] = exc
+
+    metrics: Optional[SandboxMetrics] = None
+    get_metrics = getattr(client, "get_metrics", None)
+    if (
+        include_metrics
+        and map_runtime_state(status.state) is ContainerStatus.RUNNING
+        and callable(get_metrics)
+    ):
+        get_metrics_call = cast(
+            Callable[[str], Awaitable[Optional[SandboxMetrics]]],
+            get_metrics,
+        )
+        # noinspection broad-exception
+        try:
+            metrics = await get_metrics_call(container_id)
+        except SandboxNotFoundError:
+            raise
+        except Exception:  # noqa: BLE001 Metrics are optional runtime data.
+            metrics = None
+    return SandboxRuntimeSnapshot(
+        status=status,
+        endpoints=endpoints,
+        endpoint_errors=endpoint_errors,
+        metrics=metrics if isinstance(metrics, SandboxMetrics) else None,
+    )
 
 
 @asynccontextmanager
@@ -1369,65 +1448,56 @@ async def get_status(
     return await _get_status_for_row(row)
 
 
+async def _raise_missing_backend(
+    row: ContainerRow,
+    exc: Exception,
+) -> ContainerStatusView:
+    await mark_missing_container_business_deleted(row.container_id)
+    current = await _get_service_record_snapshot(row.service_id)
+    if current is not None and current.stop_at is not None:
+        return _stopped_status_view(current)
+    raise ContainerNotFoundError("云端沙箱后端不存在") from exc
+
+
 async def _get_status_for_row(row: ContainerRow) -> ContainerStatusView:
-    """根据已解析的业务记录查询运行态，内部仍以真实容器 ID 访问后端。"""
+    """Fetch runtime fields together; metrics come only from the scheduler cache."""
     container_id = row.container_id
     if row.stop_at is not None:
         return _stopped_status_view(row)
     try:
-        status: SandboxStatus = await get_opensandbox_client().get_status(container_id)
+        snapshot = await fetch_runtime_snapshot(container_id, row.container_type)
     except SandboxNotFoundError as exc:
-        await mark_missing_container_business_deleted(container_id)
-        current = await _get_service_record_snapshot(row.service_id)
-        if current is not None and current.stop_at is not None:
-            return _stopped_status_view(current)
-        raise ContainerNotFoundError("云端沙箱后端不存在") from exc
+        return await _raise_missing_backend(row, exc)
     except Exception as exc:
         _raise_backend_service_error("获取容器状态", exc)
 
+    status = snapshot.status
     business = resolve_container_status(row.git_fin_status, status.state)
-    endpoint: Optional[str] = None
-    # noinspection broad-exception
-    try:
-        ep: SandboxEndpoint = await get_opensandbox_client().get_endpoint(
-            container_id,
-            Constants.CONTAINER_SSH_PORT.value,
-        )
-        endpoint = ep.endpoint
-    except SandboxNotFoundError as exc:
-        await mark_missing_container_business_deleted(container_id)
-        current = await _get_service_record_snapshot(row.service_id)
-        if current is not None and current.stop_at is not None:
-            return _stopped_status_view(current)
-        raise ContainerNotFoundError("云端沙箱后端不存在") from exc
-    except Exception as exc:  # noqa: BLE001
-        _raise_backend_service_error("获取容器端点", exc)
+    ssh_port = Constants.CONTAINER_SSH_PORT.value
+    endpoint_error = snapshot.endpoint_errors.get(ssh_port)
+    if isinstance(endpoint_error, SandboxNotFoundError):
+        return await _raise_missing_backend(row, endpoint_error)
+    if endpoint_error is not None:
+        _raise_backend_service_error("获取容器端点", endpoint_error)
+    ssh_endpoint = snapshot.endpoints.get(ssh_port)
+    endpoint = ssh_endpoint.endpoint if ssh_endpoint is not None else None
 
     api_url: Optional[str] = None
     if map_runtime_state(status.state) is ContainerStatus.RUNNING:
-        # noinspection broad-exception
-        try:
-            api_ep: SandboxEndpoint = await get_opensandbox_client().get_endpoint(
-                container_id,
-                Constants.CONTAINER_TSCODE_API_PORT.value,
-            )
-            api_url = api_ep.endpoint or None
-        except SandboxNotFoundError as exc:
-            await mark_missing_container_business_deleted(container_id)
-            current = await _get_service_record_snapshot(row.service_id)
-            if current is not None and current.stop_at is not None:
-                return _stopped_status_view(current)
-            raise ContainerNotFoundError("云端沙箱后端不存在") from exc
-        except Exception:  # noqa: BLE001 Tscode endpoint is optional runtime data.
-            api_url = None
+        api_port = Constants.CONTAINER_TSCODE_API_PORT.value
+        api_error = snapshot.endpoint_errors.get(api_port)
+        if isinstance(api_error, SandboxNotFoundError):
+            return await _raise_missing_backend(row, api_error)
+        api_endpoint = snapshot.endpoints.get(api_port)
+        if api_error is None and api_endpoint is not None:
+            api_url = api_endpoint.endpoint or None
 
-    # A paused/transitioning sandbox cannot serve execd metrics.  Metrics are
-    # optional, so do not delay the lifecycle status response for that probe.
-    if business is ContainerStatus.RUNNING:
-        cpu_usage, memory_usage = await _get_metrics(container_id, row.service_id)
-    else:
-        cpu_usage, memory_usage = None, None
-
+    novnc_endpoint = snapshot.endpoints.get(NOVNC_PORT)
+    cached_metrics = (
+        _cached_metrics(container_id)
+        if business is ContainerStatus.RUNNING
+        else (None, None)
+    )
     return ContainerStatusView(
         container_id=container_id,
         service_id=row.service_id,
@@ -1436,12 +1506,14 @@ async def _get_status_for_row(row: ContainerRow) -> ContainerStatusView:
         container_type=row.container_type,
         endpoint=endpoint,
         api_url=api_url,
-        novnc_url=await _novnc_url(container_id, row.container_type),
+        novnc_url=build_novnc_url(
+            novnc_endpoint.endpoint if novnc_endpoint is not None else None
+        ),
         started_at=status.transitioned_at,
         expires_at=add_hours_to_iso(row.created_at, row.expiration_hours),
         renew_count=row.renew_count,
-        cpu_usage=cpu_usage,
-        memory_usage=memory_usage,
+        cpu_usage=cached_metrics[0],
+        memory_usage=cached_metrics[1],
         gitee_url=row.gitee_url,
         gitee_branch=row.gitee_branch,
         api_token=row.api_token,
@@ -1821,33 +1893,14 @@ async def restore(service_id: str, expiration_hours: int) -> ContainerStatusView
     return await get_status(service_id)
 
 
-async def _get_metrics(
-    container_id: str,
-    service_id: str,
-) -> tuple[Optional[float], Optional[float]]:
-    """读取容器资源使用率；指标不可用时返回空值且不影响状态查询。"""
-    get_metrics_method = getattr(get_opensandbox_client(), "get_metrics", None)
-    if not callable(get_metrics_method):
+def _cached_metrics(container_id: str) -> tuple[Optional[float], Optional[float]]:
+    """读取调度器最近的指标样本；状态 API 不直接请求 execd。"""
+    from scheduler.lifecycle import get_cached_runtime
+
+    cached = get_cached_runtime(container_id)
+    if cached is None or cached.runtime_status is not ContainerStatus.RUNNING:
         return None, None
-    get_metrics = cast(
-        Callable[[str], Awaitable[Optional[SandboxMetrics]]],
-        get_metrics_method,
-    )
-    # noinspection broad-exception
-    try:
-        # noinspection calling-non-callable
-        metrics = await get_metrics(container_id)
-    except SandboxNotFoundError as exc:
-        await mark_missing_container_business_deleted(container_id)
-        current = await _get_service_record_snapshot(service_id)
-        if current is not None and current.stop_at is not None:
-            return None, None
-        raise ContainerNotFoundError("云端沙箱后端不存在") from exc
-    except Exception:
-        return None, None
-    if not isinstance(metrics, SandboxMetrics):
-        return None, None
-    return metrics.cpu_usage, metrics.memory_usage
+    return cached.cpu_usage, cached.memory_usage
 
 
 async def _persist_stop_intent(service_id: str, container_id: str) -> None:
@@ -2637,6 +2690,7 @@ async def _to_admin_view(row: ContainerRow) -> AdminContainerView:
     cpu_usage: Optional[float] = None
     memory_usage: Optional[float] = None
     api_url: Optional[str] = None
+    novnc_url: Optional[str] = None
     # 有效期来自持久化业务字段，不能依赖运行时状态缓存。
     expires_at = add_hours_to_iso(row.created_at, row.expiration_hours)
     if row.deleted_at is not None:
@@ -2648,6 +2702,7 @@ async def _to_admin_view(row: ContainerRow) -> AdminContainerView:
         status = resolve_container_status(row.git_fin_status, runtime.status)
         endpoint = runtime.endpoint
         api_url = runtime.api_url
+        novnc_url = runtime.novnc_url
         started_at = runtime.started_at
         cpu_usage = runtime.cpu_usage
         memory_usage = runtime.memory_usage
@@ -2671,7 +2726,7 @@ async def _to_admin_view(row: ContainerRow) -> AdminContainerView:
         git_fin_status=get_public_git_fin_status(row.git_fin_status),
         endpoint=endpoint,
         api_url=api_url,
-        novnc_url=await _novnc_url(row.container_id, row.container_type),
+        novnc_url=novnc_url,
         started_at=started_at,
         expires_at=expires_at,
         cpu_usage=cpu_usage,
@@ -2700,10 +2755,19 @@ async def _get_admin_runtime(row: ContainerRow) -> ContainerStatusView:
             git_fin_status=cached.git_fin_status,
             endpoint=cached.endpoint,
             api_url=cached.api_url,
+            novnc_url=cached.novnc_url,
             started_at=cached.started_at,
             renew_count=row.renew_count,
-            cpu_usage=cached.cpu_usage,
-            memory_usage=cached.memory_usage,
+            cpu_usage=(
+                cached.cpu_usage
+                if cached.status is ContainerStatus.RUNNING
+                else None
+            ),
+            memory_usage=(
+                cached.memory_usage
+                if cached.status is ContainerStatus.RUNNING
+                else None
+            ),
             auto_test_id=row.auto_test_id,
             source_business_id=row.source_business_id,
             task_type=row.task_type,

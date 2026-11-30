@@ -32,6 +32,7 @@ from infra.opensandbox.types import (
     CreatedSandbox,
     SandboxEndpoint,
     SandboxMetrics,
+    SandboxRuntimeSnapshot,
     SandboxStatus,
     SandboxVolume,
 )
@@ -254,6 +255,124 @@ class OpenSandboxClient:
             headers=dict(endpoint.headers or {})
         )
 
+    async def get_runtime_snapshot(
+        self,
+        container_id: str,
+        endpoint_ports: tuple[int, ...],
+        running_only_endpoint_ports: tuple[int, ...] = (),
+        *,
+        include_metrics: bool = False,
+    ) -> SandboxRuntimeSnapshot:
+        """Fetch status and requested endpoints through one management adapter."""
+        from opensandbox.adapters.factory import AdapterFactory
+        from opensandbox.constants import DEFAULT_EXECD_PORT
+
+        sandbox_service = AdapterFactory(self._config).create_sandbox_service()
+        metrics_service: object | None = None
+        try:
+            try:
+                info = await sandbox_service.get_sandbox_info(container_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    "OpenSandbox 获取运行时快照失败: %s: %s: %s",
+                    container_id,
+                    type(exc).__name__,
+                    exc,
+                )
+                raise _classify(exc, "获取容器运行时快照失败") from exc
+
+            sdk_status = info.status
+            status = SandboxStatus(
+                state=sdk_status.state,
+                reason=sdk_status.reason,
+                message=sdk_status.message,
+                transitioned_at=(
+                    _to_timezone_iso(sdk_status.last_transition_at)
+                    if sdk_status.last_transition_at is not None
+                    else None
+                ),
+            )
+            ports = list(dict.fromkeys(endpoint_ports))
+            if status.state.strip().upper() == "RUNNING":
+                ports.extend(
+                    port for port in running_only_endpoint_ports if port not in ports
+                )
+
+            endpoints: dict[int, SandboxEndpoint] = {}
+            endpoint_errors: dict[int, Exception] = {}
+            for port in ports:
+                try:
+                    endpoint = await sandbox_service.get_sandbox_endpoint(
+                        container_id,
+                        port,
+                        self._config.use_server_proxy,
+                    )
+                    endpoints[port] = SandboxEndpoint(
+                        endpoint=endpoint.endpoint,
+                        headers=dict(endpoint.headers or {}),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    classified = _classify(exc, "获取容器端点失败")
+                    logger.error(
+                        "OpenSandbox 获取容器端点失败: %s port %s: %s: %s",
+                        container_id,
+                        port,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    endpoint_errors[port] = classified
+
+            metrics: Optional[SandboxMetrics] = None
+            if include_metrics and status.state.strip().upper() == "RUNNING":
+                try:
+                    execd_endpoint = await sandbox_service.get_sandbox_endpoint(
+                        container_id,
+                        DEFAULT_EXECD_PORT,
+                        self._config.use_server_proxy,
+                    )
+                    execd_endpoint = execd_endpoint.model_copy(
+                        update={
+                            "endpoint": rewrite_loopback_endpoint(
+                                execd_endpoint.endpoint
+                            )
+                        }
+                    )
+                    metrics_config = self._config.model_copy(
+                        update={
+                            "request_timeout": timedelta(seconds=self._metrics_timeout),
+                            "headers": dict(self._config.headers),
+                        }
+                    )
+                    metrics_factory = AdapterFactory(metrics_config)
+                    metrics_service = metrics_factory.create_metrics_service(
+                        execd_endpoint
+                    )
+                    get_metrics = getattr(metrics_service, "get_metrics")
+                    raw_metrics = await get_metrics(container_id)
+                    metrics = _metrics_from_raw(raw_metrics, container_id)
+                except Exception as exc:  # noqa: BLE001
+                    classified = _classify(exc, "获取容器资源使用率失败")
+                    if isinstance(classified, SandboxNotFoundError):
+                        raise classified from exc
+                    logger.debug(
+                        "OpenSandbox 获取容器资源使用率失败（忽略）: %s: %s: %s",
+                        container_id,
+                        type(exc).__name__,
+                        exc,
+                    )
+
+            return SandboxRuntimeSnapshot(
+                status=status,
+                endpoints=endpoints,
+                endpoint_errors=endpoint_errors,
+                metrics=metrics,
+            )
+        finally:
+            try:
+                await _close_sdk_service(metrics_service)
+            finally:
+                await _close_sdk_service(sandbox_service)
+
     async def get_metrics(self, container_id: str) -> Optional[SandboxMetrics]:
         """获取容器当前 CPU/内存使用率；指标不可用时返回空值。"""
         try:
@@ -271,29 +390,7 @@ class OpenSandboxClient:
                 exc,
             )
             return None
-        try:
-            cpu_usage = _metric_number(
-                getattr(raw, "cpu_used_percentage", getattr(raw, "cpu_used_pct", None)),
-                "CPU 使用率",
-            )
-            memory_total = _metric_number(
-                getattr(raw, "memory_total_in_mib", getattr(raw, "mem_total_mib", None)),
-                "内存总量",
-            )
-            memory_used = _metric_number(
-                getattr(raw, "memory_used_in_mib", getattr(raw, "mem_used_mib", None)),
-                "内存使用量",
-            )
-        except (TypeError, ValueError) as exc:
-            logger.debug(
-                "OpenSandbox 获取容器资源使用率失败: %s: %s: %s",
-                container_id,
-                type(exc).__name__,
-                exc,
-            )
-            return None
-        memory_usage = (memory_used / memory_total * 100) if memory_total > 0 else 0.0
-        return SandboxMetrics(cpu_usage=cpu_usage, memory_usage=memory_usage)
+        return _metrics_from_raw(raw, container_id)
 
     async def get_logs(self, container_id: str) -> str:
         """获取容器日志；固定请求 OpenSandbox 最后 10000 行。"""
@@ -580,6 +677,34 @@ def _metric_number(value: object, label: str) -> float:
     if number < 0 or number != number or number in (float("inf"), float("-inf")):
         raise ValueError(f"{label}非法: {value!r}")
     return number
+
+
+def _metrics_from_raw(raw: object, container_id: str) -> Optional[SandboxMetrics]:
+    if raw is None:
+        return None
+    try:
+        cpu_usage = _metric_number(
+            getattr(raw, "cpu_used_percentage", getattr(raw, "cpu_used_pct", None)),
+            "CPU 使用率",
+        )
+        memory_total = _metric_number(
+            getattr(raw, "memory_total_in_mib", getattr(raw, "mem_total_mib", None)),
+            "内存总量",
+        )
+        memory_used = _metric_number(
+            getattr(raw, "memory_used_in_mib", getattr(raw, "mem_used_mib", None)),
+            "内存使用量",
+        )
+    except (TypeError, ValueError) as exc:
+        logger.debug(
+            "OpenSandbox 获取容器资源使用率失败: %s: %s: %s",
+            container_id,
+            type(exc).__name__,
+            exc,
+        )
+        return None
+    memory_usage = (memory_used / memory_total * 100) if memory_total > 0 else 0.0
+    return SandboxMetrics(cpu_usage=cpu_usage, memory_usage=memory_usage)
 
 
 async def _is_in_state(

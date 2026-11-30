@@ -49,6 +49,8 @@ _ENV_PREFIX = "TA_SS_"
 #: 容器最长有效时长（小时）；0 仍表示永不过期。
 MAX_CONTAINER_EXPIRATION_HOURS = 365 * 24
 
+_DEFAULT_METRICS_REFRESH_INTERVAL_SECONDS = 30
+
 _LOG_LEVELS: tuple[str, ...] = ("DEBUG", "INFO", "WARNING", "ERROR")
 
 # 容器创建限制
@@ -115,6 +117,8 @@ class Settings:
     rest_api_password: str
     #: 日志级别：DEBUG / INFO / WARNING / ERROR
     log_level: str
+    #: 资源指标采样周期（秒）
+    metrics_refresh_interval_seconds: int = 30
     #: 容器内 PIP 包索引地址；为空时不设置，非空必须为 HTTP/HTTPS URL
     container_pip_index_url: str = ""
     #: 容器内 NPM Registry 地址；为空时不设置，非空必须为 HTTP/HTTPS URL
@@ -379,6 +383,11 @@ settings: Settings = Settings(
     rest_api_username=_string("REST_API_USERNAME"),
     rest_api_password=_string("REST_API_PASSWORD"),
     scheduler_poll_interval_seconds=_int("SCHEDULER_POLL_INTERVAL_SECONDS", 5, minimum=1),
+    metrics_refresh_interval_seconds=_int(
+        "METRICS_REFRESH_INTERVAL_SECONDS",
+        _DEFAULT_METRICS_REFRESH_INTERVAL_SECONDS,
+        minimum=1,
+    ),
     rest_api_port=_int("REST_API_PORT", 8080, minimum=1, maximum=65535),
     service_url=_string("SERVICE_URL"),
     log_level=_log_level,

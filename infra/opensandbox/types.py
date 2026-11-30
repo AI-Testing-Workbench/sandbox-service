@@ -15,6 +15,7 @@ __all__ = [
     "SandboxStatus",
     "SandboxEndpoint",
     "SandboxMetrics",
+    "SandboxRuntimeSnapshot",
     "CreatedSandbox",
     "SandboxVolume",
 ]
@@ -47,6 +48,16 @@ class SandboxMetrics:
 
     cpu_usage: float
     memory_usage: float
+
+
+@dataclass(frozen=True)
+class SandboxRuntimeSnapshot:
+    """Runtime fields fetched through one OpenSandbox management service."""
+
+    status: SandboxStatus
+    endpoints: dict[int, SandboxEndpoint] = field(default_factory=dict)
+    endpoint_errors: dict[int, Exception] = field(default_factory=dict)
+    metrics: Optional[SandboxMetrics] = None
 
 
 @dataclass(frozen=True)

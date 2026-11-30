@@ -14,9 +14,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Awaitable, Callable, Optional, cast
+from typing import Awaitable, Callable, Optional
 from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
@@ -86,6 +87,9 @@ class CachedRuntimeStatus:
     cpu_usage: Optional[float] = None
     memory_usage: Optional[float] = None
     git_fin_status: str = "pending"
+    runtime_status: Optional[ContainerStatus] = None
+    metrics_sampled_at: Optional[float] = None
+    novnc_url: Optional[str] = None
 
 
 # 管理 API 需要的运行时附加字段也随状态刷新缓存，避免每次请求直连后端。
@@ -295,6 +299,27 @@ async def delete_failed_containers() -> list[str]:
 # ---------------------------------------------------------------------------
 # T7.3 保留期检查（独立；物理删除前二次核对 deleted_at 防与管理 API 恢复竞争）
 # ---------------------------------------------------------------------------
+async def _retry_pending_remote_delete(
+    container_id: str,
+    repo: ContainerRepository,
+) -> None:
+    """重试持久化的远端删除意图；失败时保留意图供下一轮重试。"""
+    client = _container.get_opensandbox_client()
+    try:
+        await client.delete(container_id)
+    except SandboxNotFoundError:
+        pass
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "重试删除业务删除后端失败 %s: %s: %s",
+            container_id,
+            type(exc).__name__,
+            exc,
+        )
+        return
+    await repo.clear_stop_intent(container_id)
+
+
 async def purge_containers() -> list[str]:
     """业务删除期间重试远端 Delete，保留期到期后清理卷和数据库记录。
 
@@ -336,41 +361,10 @@ async def purge_containers() -> list[str]:
                         logger.exception("物理保留时间字段非法，保留本地记录: %s", container_id)
 
                 if not purge_due:
-                    client = _container.get_opensandbox_client()
                     if current.stop_at is not None:
                         # A prior business-delete request may have been interrupted
                         # after persisting intent but before the remote Delete.
-                        try:
-                            await client.delete(container_id)
-                        except SandboxNotFoundError:
-                            pass
-                        except Exception as exc:  # noqa: BLE001
-                            logger.error(
-                                "重试删除业务删除后端失败 %s: %s: %s",
-                                container_id,
-                                type(exc).__name__,
-                                exc,
-                            )
-                            continue
-                        await repo.clear_stop_intent(container_id)
-                    else:
-                        # Keep legacy presence scanning, but remote absence no longer
-                        # shortens the configured volume/data retention window.
-                        try:
-                            await client.get_status(container_id)
-                        except SandboxNotFoundError:
-                            pass
-                        except OpenSandboxError as exc:
-                            logger.error("检查业务删除容器是否存在失败 %s: %s", container_id, exc)
-                            continue
-                        except Exception as exc:  # noqa: BLE001
-                            logger.error(
-                                "检查业务删除容器是否存在失败 %s: %s: %s",
-                                container_id,
-                                type(exc).__name__,
-                                exc,
-                            )
-                            continue
+                        await _retry_pending_remote_delete(container_id, repo)
                     continue
 
                 is_failed = (
@@ -381,20 +375,7 @@ async def purge_containers() -> list[str]:
                     if current.stop_at is not None:
                         # Finish a persisted remote Delete intent, but retain the
                         # zero-expiration service row and its volume indefinitely.
-                        client = _container.get_opensandbox_client()
-                        try:
-                            await client.delete(container_id)
-                        except SandboxNotFoundError:
-                            pass
-                        except Exception as exc:  # noqa: BLE001
-                            logger.error(
-                                "重试删除业务删除后端失败 %s: %s: %s",
-                                container_id,
-                                type(exc).__name__,
-                                exc,
-                            )
-                            continue
-                        await repo.clear_stop_intent(container_id)
+                        await _retry_pending_remote_delete(container_id, repo)
                     continue
 
                 # At retention expiry, remote absence is idempotent success and
@@ -436,8 +417,8 @@ async def refresh_status_cache() -> None:
 
     状态映射（v4 §8.3）：Running → `running`；Paused/Terminated 及兼容退出态 →
     `stopped`；Failed → `failed`；Pending/Pausing/Resuming/Stopping 等过渡态 →
-    `pending`；不可达 → `unknown`；活跃 sandbox 意外消失时标记为业务删除；非运行态不请求指标，
-    运行态指标不可用时仅将指标置空。
+    `pending`；不可达 → `unknown`；活跃 sandbox 意外消失时标记为业务删除；运行态指标按
+    30 秒周期采样，并保留最近一次成功结果。
     单个容器刷新失败不会中断本轮，最终日志会单独统计状态/端点失败数量。
     """
     async with session_scope() as session:
@@ -448,6 +429,7 @@ async def refresh_status_cache() -> None:
     for row in rows:
         with _status_cache_lock:
             cache_version = _cache_versions.get(row.container_id, 0)
+            previous_runtime = _runtime_cache.get(row.container_id)
         # 首轮扫描后重新确认记录仍活跃，并与业务删除/恢复串行化；否则旧快照
         # 可能在业务删除后继续访问远端，甚至把已删除记录重新写入状态缓存。
         async with _container.lifecycle_guard():
@@ -486,7 +468,11 @@ async def refresh_status_cache() -> None:
                     )
             else:
                 try:
-                    runtime, missing, failed = await _fetch_runtime_status(row.container_id)
+                    runtime, missing, failed = await _fetch_runtime_status(
+                        row.container_id,
+                        current.container_type,
+                        previous_runtime=previous_runtime,
+                    )
                 except Exception as exc:  # noqa: BLE001
                     # 单个容器异常不得中断本轮刷新；保留 unknown 快照并统计失败数。
                     logger.error(
@@ -500,8 +486,26 @@ async def refresh_status_cache() -> None:
                             status=ContainerStatus.UNKNOWN,
                             endpoint=None,
                             started_at=None,
-                            cpu_usage=None,
-                            memory_usage=None,
+                            cpu_usage=(
+                                previous_runtime.cpu_usage
+                                if previous_runtime is not None
+                                else None
+                            ),
+                            memory_usage=(
+                                previous_runtime.memory_usage
+                                if previous_runtime is not None
+                                else None
+                            ),
+                            runtime_status=(
+                                previous_runtime.runtime_status
+                                if previous_runtime is not None
+                                else ContainerStatus.UNKNOWN
+                            ),
+                            metrics_sampled_at=(
+                                previous_runtime.metrics_sampled_at
+                                if previous_runtime is not None
+                                else None
+                            ),
                         ),
                         False,
                         True,
@@ -527,12 +531,11 @@ async def refresh_status_cache() -> None:
             api_url=runtime.api_url,
             started_at=runtime.started_at,
             git_fin_status=get_public_git_fin_status(current_git_fin_status),
-            cpu_usage=runtime.cpu_usage if resolved_status is ContainerStatus.RUNNING else None,
-            memory_usage=(
-                runtime.memory_usage
-                if resolved_status is ContainerStatus.RUNNING
-                else None
-            ),
+            cpu_usage=runtime.cpu_usage,
+            memory_usage=runtime.memory_usage,
+            runtime_status=runtime.runtime_status,
+            metrics_sampled_at=runtime.metrics_sampled_at,
+            novnc_url=runtime.novnc_url,
         )
         updates[row.container_id] = updated_runtime
         update_versions[row.container_id] = cache_version
@@ -616,92 +619,132 @@ async def _fetch_status_details(
 
 async def _fetch_runtime_status(
     container_id: str,
+    container_type: str = "testagent_cloud",
+    *,
+    previous_runtime: Optional[CachedRuntimeStatus] = None,
 ) -> tuple[Optional[CachedRuntimeStatus], bool, bool]:
-    """获取状态及管理 API 展示所需附加字段。"""
-    status, missing, started_at, failed = await _fetch_status_details(container_id)
-    if missing:
-        return None, True, False
-
-    # 状态已经获取失败时不再额外请求端点，避免一次刷新产生两次连接错误。
-    if failed:
-        return (
-            CachedRuntimeStatus(status=status, endpoint=None, started_at=started_at),
-            False,
-            True,
-        )
-
-    endpoint: Optional[str] = None
-    api_url: Optional[str] = None
-    client = _container.get_opensandbox_client()
-    # noinspection broad-exception
+    """获取单次运行时快照，仅在指标缓存到期时采样。"""
+    sampled_at = time.monotonic()
+    metrics_due = (
+        previous_runtime is None
+        or previous_runtime.runtime_status is not ContainerStatus.RUNNING
+        or previous_runtime.metrics_sampled_at is None
+        or sampled_at - previous_runtime.metrics_sampled_at
+        >= settings.metrics_refresh_interval_seconds
+    )
     try:
-        endpoint_result = await client.get_endpoint(
+        snapshot = await _container.fetch_runtime_snapshot(
             container_id,
-            Constants.CONTAINER_SSH_PORT.value,
+            container_type,
+            include_metrics=metrics_due,
         )
-        endpoint = endpoint_result.endpoint
-    except AttributeError:
-        # 兼容只实现状态接口的测试替身；正式客户端始终提供该方法。
-        pass
     except SandboxNotFoundError:
         return None, True, False
     except OpenSandboxError as exc:
-        # 端点不是状态缓存的必要字段，但仍记录后端故障且不重复打印堆栈。
-        logger.error("状态刷新获取端点失败: %s: %s", container_id, exc)
-        failed = True
-    except Exception as exc:  # noqa: BLE001 端点获取失败不影响状态缓存
+        logger.error("状态刷新失败: %s: %s", container_id, exc)
+        return (
+            CachedRuntimeStatus(
+                status=ContainerStatus.UNKNOWN,
+                runtime_status=(
+                    previous_runtime.runtime_status
+                    if previous_runtime is not None
+                    else ContainerStatus.UNKNOWN
+                ),
+                cpu_usage=previous_runtime.cpu_usage if previous_runtime else None,
+                memory_usage=previous_runtime.memory_usage if previous_runtime else None,
+                metrics_sampled_at=(
+                    previous_runtime.metrics_sampled_at if previous_runtime else None
+                ),
+            ),
+            False,
+            True,
+        )
+    except Exception as exc:  # noqa: BLE001
         logger.error(
-            "状态刷新获取端点失败: %s: %s: %s",
+            "状态刷新失败: %s: %s: %s",
             container_id,
             type(exc).__name__,
             exc,
         )
+        return (
+            CachedRuntimeStatus(
+                status=ContainerStatus.UNKNOWN,
+                runtime_status=(
+                    previous_runtime.runtime_status
+                    if previous_runtime is not None
+                    else ContainerStatus.UNKNOWN
+                ),
+                cpu_usage=previous_runtime.cpu_usage if previous_runtime else None,
+                memory_usage=previous_runtime.memory_usage if previous_runtime else None,
+                metrics_sampled_at=(
+                    previous_runtime.metrics_sampled_at if previous_runtime else None
+                ),
+            ),
+            False,
+            True,
+        )
+
+    runtime_status = map_runtime_state(snapshot.status.state)
+    failed = False
+    ssh_port = Constants.CONTAINER_SSH_PORT.value
+    endpoint: Optional[str] = None
+    ssh_error = snapshot.endpoint_errors.get(ssh_port)
+    if isinstance(ssh_error, SandboxNotFoundError):
+        return None, True, False
+    if ssh_error is not None:
+        logger.error("状态刷新获取端点失败: %s: %s", container_id, ssh_error)
         failed = True
+    else:
+        ssh_endpoint = snapshot.endpoints.get(ssh_port)
+        endpoint = ssh_endpoint.endpoint if ssh_endpoint is not None else None
 
-    if status is ContainerStatus.RUNNING:
-        # noinspection broad-exception
-        try:
-            api_endpoint = await client.get_endpoint(
-                container_id,
-                Constants.CONTAINER_TSCODE_API_PORT.value,
-            )
-            api_url = api_endpoint.endpoint or None
-        except SandboxNotFoundError:
+    api_url: Optional[str] = None
+    if runtime_status is ContainerStatus.RUNNING:
+        api_port = Constants.CONTAINER_TSCODE_API_PORT.value
+        api_error = snapshot.endpoint_errors.get(api_port)
+        if isinstance(api_error, SandboxNotFoundError):
             return None, True, False
-        except Exception:  # noqa: BLE001 The Tscode endpoint is optional.
-            api_url = None
+        api_endpoint = snapshot.endpoints.get(api_port)
+        if api_error is None and api_endpoint is not None:
+            api_url = api_endpoint.endpoint or None
 
-    cpu_usage: Optional[float] = None
-    memory_usage: Optional[float] = None
-    # A paused or transitional sandbox cannot answer execd metrics.  Status is
-    # the authoritative lifecycle field, so only probe metrics for RUNNING.
-    if status is ContainerStatus.RUNNING:
-        get_metrics = getattr(client, "get_metrics", None)
-        if callable(get_metrics):
-            # noinspection unnecessary-cast
-            get_metrics_callable = cast(
-                Callable[[str], Awaitable[object]],
-                get_metrics,
-            )
-            # noinspection broad-exception
-            try:
-                metrics = await get_metrics_callable(container_id)
-                if isinstance(metrics, SandboxMetrics):
-                    cpu_usage = metrics.cpu_usage
-                    memory_usage = metrics.memory_usage
-            except SandboxNotFoundError:
-                return None, True, False
-            except Exception:  # noqa: BLE001 资源指标失败不影响状态缓存
-                pass
+    novnc_endpoint = snapshot.endpoints.get(_container.NOVNC_PORT)
+    novnc_url = _container.build_novnc_url(
+        novnc_endpoint.endpoint if novnc_endpoint is not None else None
+    )
+    metrics_attempted = metrics_due and runtime_status is ContainerStatus.RUNNING
+    cpu_usage: Optional[float]
+    memory_usage: Optional[float]
+    if metrics_attempted and isinstance(snapshot.metrics, SandboxMetrics):
+        cpu_usage = snapshot.metrics.cpu_usage
+        memory_usage = snapshot.metrics.memory_usage
+    elif runtime_status is ContainerStatus.RUNNING:
+        cpu_usage = previous_runtime.cpu_usage if previous_runtime else None
+        memory_usage = previous_runtime.memory_usage if previous_runtime else None
+    else:
+        cpu_usage = None
+        memory_usage = None
+    metrics_sampled_at = (
+        sampled_at
+        if metrics_attempted
+        else (
+            previous_runtime.metrics_sampled_at
+            if runtime_status is ContainerStatus.RUNNING and previous_runtime
+            else None
+        )
+    )
 
     return (
         CachedRuntimeStatus(
-            status=status,
+            status=runtime_status,
+            runtime_status=runtime_status,
             endpoint=endpoint,
             api_url=api_url,
-            started_at=started_at,
+            started_at=snapshot.status.transitioned_at,
             cpu_usage=cpu_usage,
             memory_usage=memory_usage,
+            metrics_sampled_at=metrics_sampled_at,
+            novnc_url=novnc_url,
         ),
         False,
         failed,

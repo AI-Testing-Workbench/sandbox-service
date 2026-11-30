@@ -15,6 +15,7 @@ from infra.opensandbox.types import (
     CreatedSandbox,
     SandboxEndpoint,
     SandboxMetrics,
+    SandboxRuntimeSnapshot,
     SandboxStatus,
     SandboxVolume,
 )
@@ -28,6 +29,7 @@ __all__ = [
     "CreatedSandbox",
     "SandboxEndpoint",
     "SandboxMetrics",
+    "SandboxRuntimeSnapshot",
     "SandboxStatus",
     "SandboxVolume",
 ]
