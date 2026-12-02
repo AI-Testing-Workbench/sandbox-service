@@ -22,6 +22,7 @@ FILEBROWSER_MOUNT_PATHS: list[str] = [
     "/app",
     "/root/.git-helper",
     "/root/.local",
+    "/opt/venv",
 ]
 
 
