@@ -69,39 +69,52 @@ class OpenCodeSessionClient:
         ) as client:
             version = await self._get_version(client)
             try:
-                session_ids = await self._list_sessions(client, filters)
-                statuses = await self._get_statuses(client, filters)
+                session_directories = await self._list_sessions(client, filters)
                 # Never union an unfiltered experimental result into a filtered snapshot.
                 experimental_sessions = (
                     await self._list_experimental_sessions(client, filters)
                     if set(filters).issubset(_EXPERIMENTAL_SESSION_FILTERS)
                     else {}
                 )
-                standard_ids = set(session_ids)
-                experimental_only: dict[str, list[str]] = {}
-                for session_id, directory in experimental_sessions.items():
-                    if session_id not in standard_ids:
-                        if directory is None:
-                            raise OpenCodeInvalidResponseError(
-                                "OpenCode V1 experimental 会话目录缺失或非法"
-                            )
-                        experimental_only.setdefault(directory, []).append(session_id)
+                for session_id, experimental_directory in experimental_sessions.items():
+                    if session_id not in session_directories:
+                        session_directories[session_id] = experimental_directory
+                        continue
+                    standard_directory = session_directories[session_id]
+                    if standard_directory is None:
+                        session_directories[session_id] = experimental_directory
+                    elif (
+                        experimental_directory is not None
+                        and standard_directory != experimental_directory
+                    ):
+                        raise OpenCodeInvalidResponseError(
+                            "OpenCode V1 会话在标准与实验性列表中的目录不一致"
+                        )
 
-                for directory, session_ids_for_directory in experimental_only.items():
-                    supplemental_statuses = await self._get_statuses(
+                sessions_by_directory: dict[str, list[str]] = {}
+                for session_id, directory in session_directories.items():
+                    if directory is None:
+                        raise OpenCodeInvalidResponseError(
+                            "OpenCode V1 会话目录缺失或非法"
+                        )
+                    sessions_by_directory.setdefault(directory, []).append(session_id)
+
+                statuses: dict[str, str] = {}
+                for directory, session_ids_for_directory in sessions_by_directory.items():
+                    directory_statuses = await self._get_statuses(
                         client, {"directory": directory}
                     )
                     for session_id in session_ids_for_directory:
-                        status = supplemental_statuses.get(session_id)
+                        status = directory_statuses.get(session_id)
                         if status is not None:
-                            statuses.setdefault(session_id, status)
+                            statuses[session_id] = status
             except OpenCodeRouteNotFoundError as exc:
                 raise OpenCodeInvalidResponseError(
                     "OpenCode V1 session API route is unavailable"
                 ) from exc
         return OpenCodeSessionSnapshot(
             version=version,
-            session_ids=tuple(dict.fromkeys((*session_ids, *experimental_sessions))),
+            session_ids=tuple(session_directories),
             statuses=statuses,
         )
 
@@ -128,19 +141,21 @@ class OpenCodeSessionClient:
     async def _list_sessions(
             client: OpenCodeClient,
             filters: dict[str, str | int | bool],
-    ) -> list[str]:
+    ) -> dict[str, Optional[str]]:
         # V1 的 `start` 是 time_updated 的下界，不是偏移量或分页游标。
         params = {**filters}
         params.setdefault("limit", _SESSION_LIMIT)
         limit = params["limit"]
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise OpenCodeInvalidResponseError("OpenCode V1 session limit 非法")
-        ids = _session_ids(await client.get_json("/session", params=params))
-        if len(ids) >= limit:
+        payload = await client.get_json("/session", params=params)
+        if not isinstance(payload, list):
+            raise OpenCodeInvalidResponseError("OpenCode V1 会话清单必须为数组")
+        if len(payload) >= limit:
             raise OpenCodeInvalidResponseError(
                 "OpenCode V1 会话数达到安全上限，无法证明清单完整"
             )
-        return list(dict.fromkeys(ids))
+        return _session_directory_map(payload, source="session")
 
     @staticmethod
     async def _list_experimental_sessions(
@@ -166,23 +181,7 @@ class OpenCodeSessionClient:
                 "OpenCode V1 experimental 会话数达到安全上限，无法证明清单完整"
             )
 
-        sessions: dict[str, Optional[str]] = {}
-        for item in payload:
-            if not isinstance(item, Mapping):
-                raise OpenCodeInvalidResponseError(
-                    "OpenCode V1 experimental 会话条目格式非法"
-                )
-            session_id = item.get("id")
-            if not isinstance(session_id, str) or not session_id:
-                raise OpenCodeInvalidResponseError(
-                    "OpenCode V1 experimental 会话 ID 缺失"
-                )
-            directory = item.get("directory")
-            sessions.setdefault(
-                session_id,
-                directory if isinstance(directory, str) and directory.strip() else None,
-            )
-        return sessions
+        return _session_directory_map(payload, source="experimental")
 
     @staticmethod
     async def _get_statuses(
@@ -212,18 +211,43 @@ def _version_major(version: str) -> int:
     return int(match.group(1))
 
 
-def _session_ids(payload: object) -> list[str]:
-    if not isinstance(payload, list):
-        raise OpenCodeInvalidResponseError("OpenCode V1 会话清单必须为数组")
-    ids: list[str] = []
-    for session in payload:
-        if not isinstance(session, Mapping):
-            raise OpenCodeInvalidResponseError("OpenCode V1 会话条目格式非法")
-        session_id = session.get("id")
+def _session_directory_map(
+        payload: list[object],
+        *,
+        source: str,
+) -> dict[str, Optional[str]]:
+    sessions: dict[str, Optional[str]] = {}
+    for item in payload:
+        if not isinstance(item, Mapping):
+            raise OpenCodeInvalidResponseError(
+                f"OpenCode V1 {source} 会话条目格式非法"
+            )
+        session_id = item.get("id")
         if not isinstance(session_id, str) or not session_id:
-            raise OpenCodeInvalidResponseError("OpenCode V1 会话 ID 缺失")
-        ids.append(session_id)
-    return ids
+            raise OpenCodeInvalidResponseError(
+                f"OpenCode V1 {source} 会话 ID 缺失"
+            )
+        directory_value = item.get("directory")
+        directory = (
+            directory_value
+            if isinstance(directory_value, str) and directory_value.strip()
+            else None
+        )
+        if session_id not in sessions:
+            sessions[session_id] = directory
+            continue
+        previous_directory = sessions[session_id]
+        if (
+            previous_directory is not None
+            and directory is not None
+            and previous_directory != directory
+        ):
+            raise OpenCodeInvalidResponseError(
+                f"OpenCode V1 {source} 会话目录冲突"
+            )
+        if previous_directory is None and directory is not None:
+            sessions[session_id] = directory
+    return sessions
 
 
 def _status_map(payload: object) -> dict[str, str]:
