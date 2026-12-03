@@ -19,6 +19,7 @@ from infra.opencode.v1.types import OpenCodeSessionSnapshot
 __all__ = ["OpenCodeSessionClient"]
 
 _SESSION_LIMIT = 10000
+_EXPERIMENTAL_SESSION_FILTERS = ("limit",)
 _VERSION_PATTERN = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?$")
 
 
@@ -70,13 +71,37 @@ class OpenCodeSessionClient:
             try:
                 session_ids = await self._list_sessions(client, filters)
                 statuses = await self._get_statuses(client, filters)
+                # Never union an unfiltered experimental result into a filtered snapshot.
+                experimental_sessions = (
+                    await self._list_experimental_sessions(client, filters)
+                    if set(filters).issubset(_EXPERIMENTAL_SESSION_FILTERS)
+                    else {}
+                )
+                standard_ids = set(session_ids)
+                experimental_only: dict[str, list[str]] = {}
+                for session_id, directory in experimental_sessions.items():
+                    if session_id not in standard_ids:
+                        if directory is None:
+                            raise OpenCodeInvalidResponseError(
+                                "OpenCode V1 experimental 会话目录缺失或非法"
+                            )
+                        experimental_only.setdefault(directory, []).append(session_id)
+
+                for directory, session_ids_for_directory in experimental_only.items():
+                    supplemental_statuses = await self._get_statuses(
+                        client, {"directory": directory}
+                    )
+                    for session_id in session_ids_for_directory:
+                        status = supplemental_statuses.get(session_id)
+                        if status is not None:
+                            statuses.setdefault(session_id, status)
             except OpenCodeRouteNotFoundError as exc:
                 raise OpenCodeInvalidResponseError(
                     "OpenCode V1 session API route is unavailable"
                 ) from exc
         return OpenCodeSessionSnapshot(
             version=version,
-            session_ids=tuple(session_ids),
+            session_ids=tuple(dict.fromkeys((*session_ids, *experimental_sessions))),
             statuses=statuses,
         )
 
@@ -116,6 +141,48 @@ class OpenCodeSessionClient:
                 "OpenCode V1 会话数达到安全上限，无法证明清单完整"
             )
         return list(dict.fromkeys(ids))
+
+    @staticmethod
+    async def _list_experimental_sessions(
+            client: OpenCodeClient,
+            filters: dict[str, str | int | bool],
+    ) -> dict[str, Optional[str]]:
+        params = {
+            key: filters[key]
+            for key in _EXPERIMENTAL_SESSION_FILTERS
+            if key in filters
+        }
+        params.setdefault("limit", _SESSION_LIMIT)
+        limit = params["limit"]
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise OpenCodeInvalidResponseError("OpenCode V1 experimental session limit 非法")
+        payload = await client.get_json("/experimental/session", params=params)
+        if not isinstance(payload, list):
+            raise OpenCodeInvalidResponseError(
+                "OpenCode V1 experimental 会话清单必须为数组"
+            )
+        if len(payload) >= limit:
+            raise OpenCodeInvalidResponseError(
+                "OpenCode V1 experimental 会话数达到安全上限，无法证明清单完整"
+            )
+
+        sessions: dict[str, Optional[str]] = {}
+        for item in payload:
+            if not isinstance(item, Mapping):
+                raise OpenCodeInvalidResponseError(
+                    "OpenCode V1 experimental 会话条目格式非法"
+                )
+            session_id = item.get("id")
+            if not isinstance(session_id, str) or not session_id:
+                raise OpenCodeInvalidResponseError(
+                    "OpenCode V1 experimental 会话 ID 缺失"
+                )
+            directory = item.get("directory")
+            sessions.setdefault(
+                session_id,
+                directory if isinstance(directory, str) and directory.strip() else None,
+            )
+        return sessions
 
     @staticmethod
     async def _get_statuses(
