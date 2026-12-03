@@ -15,19 +15,30 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import ColumnElement, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from config import Constants
 from infra.orm import (
     AdminUserRow,
     Container,
     GiteeUrlHistoryRow,
     GitCredentialRow,
+    HistoryRow,
     SettingsRow,
     WhitelistUserRow,
 )
+
+_TIMEZONE = ZoneInfo(Constants.TIMEZONE.value)
+
+
+def _now_iso() -> str:
+    """Return the service timestamp format for persisted lifecycle events."""
+    return datetime.now(_TIMEZONE).isoformat()
 
 
 def _identity_contains(session: AsyncSession, model: type[object], key: str) -> bool:
@@ -55,8 +66,22 @@ class ContainerRepository:
         self._session = session
 
     def add(self, container: Container) -> bool:
-        """新增记录，返回 True。"""
+        """新增容器及同事务的初始生命周期快照。"""
         self._session.add(container)
+        self._session.add(
+            HistoryRow(
+                service_id=container.service_id,
+                container_type=container.container_type,
+                user_id=container.user_id,
+                gitee_user=container.gitee_user,
+                gitee_repository=container.gitee_repository,
+                gitee_branch=container.gitee_branch,
+                gitee_url=container.gitee_url,
+                authorize_general_account=container.authorize_general_account,
+                created_time=container.created_at,
+                deleted_time=None,
+            )
+        )
         return True
 
     async def get(self, container_id: str) -> Optional[Container]:
@@ -114,6 +139,11 @@ class ContainerRepository:
         """物理删除记录（彻底移除）；不存在则无操作。"""
         container = await self.get(container_id)
         if container is not None:
+            await self._session.execute(
+                update(HistoryRow)
+                .where(HistoryRow.service_id == container.service_id)
+                .values(deleted_time=_now_iso())
+            )
             await self._session.delete(container)
 
     async def list_all(self) -> list[Container]:

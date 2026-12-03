@@ -1,7 +1,6 @@
 """
-表定义（v4 §6.2）：`containers`、`settings`、`whitelist_users`、`admin_users`、
-`git_credentials`；
-另含由迁移维护的 `schema_version` 元数据表。
+表定义（v4 §6.2）：`containers`、`history`、`settings`、`whitelist_users`、
+`admin_users`、`git_credentials`；另含由迁移维护的 `schema_version` 元数据表。
 
 注：`containers` 表不设唯一约束；模式/数量限制在应用层（application）校验，
 以便白名单用户跳过约束（变更 #3）。
@@ -22,6 +21,7 @@ __all__ = [
     "AdminUserRow",
     "GitCredentialRow",
     "GiteeUrlHistoryRow",
+    "HistoryRow",
     "SchemaVersionRow",
 ]
 
@@ -82,6 +82,23 @@ class Container(Base):
         default="",
         server_default="",
     )
+
+
+class HistoryRow(Base):
+    """`history` 容器表行生命周期记录。"""
+
+    __tablename__ = "history"
+
+    service_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    container_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    gitee_user: Mapped[str] = mapped_column(String(128), nullable=False)
+    gitee_repository: Mapped[str] = mapped_column(String(128), nullable=False)
+    gitee_branch: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    gitee_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    authorize_general_account: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    created_time: Mapped[str] = mapped_column(String(32), nullable=False)
+    deleted_time: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
 
 
 class GitCredentialRow(Base):
