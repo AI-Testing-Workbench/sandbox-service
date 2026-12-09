@@ -1,4 +1,4 @@
-"""FileBrowser 卷目录的创建、冲突检查和创建失败回滚。"""
+"""FileBrowser 卷资源的创建、冲突检查和创建失败回滚。"""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ def prepare_volume_directories(
     *,
     create_mount_directories: bool = True,
 ) -> PreparedVolumeDirectories:
-    """按规划递归创建目录；复制模式可暂不创建挂载叶目录。"""
+    """按规划创建目录和文件；复制模式不预建挂载叶资源。"""
     user_path_created = False
     service_path_created = False
     try:
@@ -62,9 +62,20 @@ def prepare_volume_directories(
             resource = _get_resource(client, directory_path)
             if resource is not None:
                 if directory_path in exclusive_paths or not resource.is_directory:
-                    raise VolumePathConflictError("FileBrowser 挂载目录已存在或类型错误")
+                    raise VolumePathConflictError("FileBrowser 挂载资源已存在或类型错误")
                 continue
             client.create_directory(directory_path)
+
+        if create_mount_directories:
+            for mount in plan.mount_paths:
+                if mount.resource_type != "file":
+                    continue
+                resource = _get_resource(client, mount.filebrowser_path)
+                if resource is not None:
+                    raise VolumePathConflictError(
+                        "FileBrowser 挂载资源已存在或类型错误"
+                    )
+                client.create_file(mount.filebrowser_path)
 
         return PreparedVolumeDirectories(
             plan=plan,

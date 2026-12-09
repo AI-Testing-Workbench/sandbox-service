@@ -24,7 +24,13 @@ def copy_service_volumes_best_effort(
     target: VolumePathPlan,
 ) -> bool:
     """Copy each configured mount tree, recovering empty targets after failure."""
-    if source.mount_manifest != target.mount_manifest:
+    source_manifest = tuple(
+        (mount.mount_path, mount.resource_type) for mount in source.mount_paths
+    )
+    target_manifest = tuple(
+        (mount.mount_path, mount.resource_type) for mount in target.mount_paths
+    )
+    if source_manifest != target_manifest:
         raise ValueError("来源和目标的挂载清单不一致")
 
     resources = [
@@ -72,8 +78,41 @@ def _reset_target_directories(client: FileBrowserClient, target: VolumePathPlan)
                 type(exc).__name__,
             )
 
-    # Cleanup itself is best-effort too. Ensure every required directory still
-    # exists where possible, without ever touching the source service path.
+    # If the service-root delete failed, clear only target mount leaves before
+    # restoring their configured empty resource types.
+    uncleared_mounts: set[str] = set()
+    for mount in target.mount_paths:
+        try:
+            client.get_resource(mount.filebrowser_path)
+        except FileBrowserNotFoundError:
+            continue
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "FileBrowser 复制失败后查询目标挂载资源失败: path=%s, error=%s",
+                mount.filebrowser_path,
+                type(exc).__name__,
+            )
+            uncleared_mounts.add(mount.filebrowser_path)
+            continue
+        try:
+            if not client.delete_resource(mount.filebrowser_path):
+                uncleared_mounts.add(mount.filebrowser_path)
+                logger.error(
+                    "FileBrowser 复制目标挂载资源清理未成功: %s",
+                    mount.filebrowser_path,
+                )
+        except FileBrowserNotFoundError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            uncleared_mounts.add(mount.filebrowser_path)
+            logger.error(
+                "FileBrowser 复制目标挂载资源清理失败: path=%s, error=%s",
+                mount.filebrowser_path,
+                type(exc).__name__,
+            )
+
+    # Ensure each target parent and mount leaf has the configured type where
+    # possible, without ever touching the source service path.
     for path in target.directory_paths:
         try:
             resource = client.get_resource(path)
@@ -95,6 +134,31 @@ def _reset_target_directories(client: FileBrowserClient, target: VolumePathPlan)
         else:
             if not resource.is_directory:
                 logger.error("FileBrowser 复制目标路径不是目录: %s", path)
+
+    for mount in target.mount_paths:
+        if mount.resource_type != "file":
+            continue
+        if mount.filebrowser_path in uncleared_mounts:
+            continue
+        try:
+            client.get_resource(mount.filebrowser_path)
+        except FileBrowserNotFoundError:
+            try:
+                client.create_file(mount.filebrowser_path)
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    "FileBrowser 复制失败后创建目标文件失败: path=%s, error=%s",
+                    mount.filebrowser_path,
+                    type(exc).__name__,
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "FileBrowser 复制失败后查询目标文件失败: path=%s, error=%s",
+                mount.filebrowser_path,
+                type(exc).__name__,
+            )
+        else:
+            logger.error("FileBrowser 复制目标文件叶节点仍然存在: %s", mount.filebrowser_path)
 
 
 def restore_volume_directories_best_effort(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import posixpath
 from dataclasses import dataclass
+from typing import Literal
 
 from infra.opensandbox.types import SandboxVolume
 
@@ -18,12 +19,21 @@ __all__ = [
 
 
 # 每个清单项同时表示容器目标路径和会话目录下的相对路径后缀。
-FILEBROWSER_MOUNT_PATHS: list[str] = [
-    "/app",
-    "/root/.git-helper",
-    "/root/.local",
-    "/opt/venv",
-]
+MountResourceType = Literal["directory", "file"]
+
+FILEBROWSER_MOUNT_PATHS: dict[str, MountResourceType] = {
+    # 用户目录
+    "/app": "directory",
+    # 私有文件
+    "/root/.git-helper": "directory",
+    "/root/.local": "directory",
+    # 虚拟环境
+    "/opt/venv": "directory",
+    # 定时任务
+    "/run/tscode-schedule": "directory",
+    "/etc/cron.d": "directory",
+    # "/var/log/syslog": "file",
+}
 
 
 class VolumePathError(ValueError):
@@ -32,9 +42,10 @@ class VolumePathError(ValueError):
 
 @dataclass(frozen=True)
 class MountPathPlan:
-    """一个挂载清单项对应的 FileBrowser 路径和 PVC 子路径。"""
+    """一个挂载清单项对应的资源类型、FileBrowser 路径和 PVC 子路径。"""
 
     mount_path: str
+    resource_type: MountResourceType
     filebrowser_path: str
     pvc_sub_path: str
 
@@ -72,17 +83,24 @@ def build_volume_path_plan(
     mount_paths: list[MountPathPlan] = []
     directory_paths: list[str] = [user_path, service_path]
 
-    for mount_path in FILEBROWSER_MOUNT_PATHS:
+    for mount_path, resource_type in FILEBROWSER_MOUNT_PATHS.items():
         _validate_mount_path(mount_path)
+        if resource_type not in ("directory", "file"):
+            raise VolumePathError("挂载资源类型必须为 `directory` 或 `file`")
         relative_path = mount_path.lstrip("/")
         filebrowser_path = posixpath.join(service_path, relative_path)
         mount_plan = MountPathPlan(
             mount_path=mount_path,
+            resource_type=resource_type,
             filebrowser_path=filebrowser_path,
             pvc_sub_path=filebrowser_path.lstrip("/"),
         )
         mount_paths.append(mount_plan)
-        for parent_path in _path_prefixes(filebrowser_path):
+        directory_leaf = resource_type == "directory"
+        directory_path = (
+            filebrowser_path if directory_leaf else posixpath.dirname(filebrowser_path)
+        )
+        for parent_path in _path_prefixes(directory_path):
             if parent_path not in directory_paths:
                 directory_paths.append(parent_path)
 
