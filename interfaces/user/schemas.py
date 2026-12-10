@@ -114,7 +114,6 @@ class ContainerFilesItem(BaseModel):
     service_id: str = Field(description="云端沙箱服务 ID")
     type: str = Field(description="云端沙箱类型")
     status: str = Field(description="云端沙箱状态")
-    git_fin_status: str = Field(description="Git 初始化最终状态")
     expires_at: str | None = Field(description="云端沙箱预计删除时间")
     file_share_url: str = Field(
         description="云端沙箱产物共享链接",
@@ -123,6 +122,7 @@ class ContainerFilesItem(BaseModel):
     gitee_repository: str = Field(description="码云仓库")
     gitee_url: str = Field(description="码云仓库地址")
     gitee_branch: str | None = Field(description="码云仓库分支")
+    git_fin_status: str = Field(description="Git 初始化最终状态")
 
 
 class ContainerFilesResponse(BaseModel):

@@ -29,6 +29,7 @@ from interfaces.admin.containers import router as admin_container_router
 from interfaces.admin.images import router as admin_image_router
 from interfaces.admin.state import router as admin_state_router
 from interfaces.admin.users import router as admin_user_router
+from interfaces.data import router as data_router
 from interfaces.git import router as git_router
 from interfaces.robot import router as robot_router
 from interfaces.user.containers import router as user_container_router
@@ -46,6 +47,97 @@ _DOC_PATHS = {"/docs", "/redoc", "/openapi.json"}
 _INTERNAL_REFERENCE_PATTERN = re.compile(
     r"\s*(?:v4\s*§\s*[\w./~、-]+|变更\s*#\s*\d+)"
 )
+_OPENAPI_PROPERTY_ORDERS = {
+    "AdminCreateContainerRequest": (
+        "user_id",
+        "image",
+        "from",
+        "replace",
+        "type",
+        "gitee_user",
+        "gitee_repository",
+        "gitee_branch",
+        "gitee_url",
+        "authorize_general_account",
+        "auto_test_id",
+        "source_business_id",
+        "task_type",
+        "expiration_hours",
+        "cpu",
+        "memory",
+        "skip_git",
+        "enable_testagent_auto_start",
+    ),
+    "AdminContainerResponse": (
+        "service_id",
+        "image",
+        "type",
+        "novnc_url",
+        "status",
+        "endpoint",
+        "started_at",
+        "expires_at",
+        "renew_count",
+        "api_url",
+        "api_token",
+        "file_share_url",
+        "auto_test_id",
+        "source_business_id",
+        "task_type",
+        "cpu_usage",
+        "memory_usage",
+        "container_id",
+        "user_id",
+        "gitee_user",
+        "gitee_repository",
+        "gitee_branch",
+        "gitee_url",
+        "git_fin_status",
+        "created_at",
+        "expiration_hours",
+        "authorize_general_account",
+        "deleted_at",
+        "business_deleted",
+    ),
+    "CreateContainerRequest": (
+        "user_id",
+        "type",
+        "from",
+        "gitee_user",
+        "gitee_repository",
+        "gitee_branch",
+        "gitee_url",
+        "authorize_general_account",
+        "auto_test_id",
+        "source_business_id",
+        "task_type",
+        "skip_git",
+        "enable_testagent_auto_start",
+    ),
+    "ContainerStatusResponse": (
+        "service_id",
+        "type",
+        "novnc_url",
+        "status",
+        "endpoint",
+        "started_at",
+        "expires_at",
+        "renew_count",
+        "api_url",
+        "api_token",
+        "file_share_url",
+        "auto_test_id",
+        "source_business_id",
+        "task_type",
+        "cpu_usage",
+        "memory_usage",
+        "gitee_user",
+        "gitee_repository",
+        "gitee_url",
+        "gitee_branch",
+        "git_fin_status",
+    ),
+}
 
 
 def create_app() -> FastAPI:
@@ -77,6 +169,7 @@ def create_app() -> FastAPI:
     app.include_router(admin_container_router)
     app.include_router(admin_state_router)
     app.include_router(volume_router)
+    app.include_router(data_router)
     app.include_router(git_router)
     app.include_router(robot_router)
 
@@ -154,6 +247,7 @@ def create_app() -> FastAPI:
                 if isinstance(operation, dict):
                     operation.get("responses", {}).pop("422", None)
         _remove_internal_references(schema)
+        _apply_openapi_property_orders(schema)
         app.openapi_schema = schema
         return schema
 
@@ -197,3 +291,14 @@ def _remove_internal_references(value: object) -> None:
     elif isinstance(value, list):
         for item in value:
             _remove_internal_references(item)
+
+
+def _apply_openapi_property_orders(schema: dict[str, Any]) -> None:
+    schemas = schema["components"]["schemas"]
+    for schema_name, field_order in _OPENAPI_PROPERTY_ORDERS.items():
+        properties = schemas[schema_name]["properties"]
+        if set(properties) != set(field_order):
+            raise RuntimeError(f"OpenAPI field set changed for {schema_name}")
+        schemas[schema_name]["properties"] = {
+            field_name: properties[field_name] for field_name in field_order
+        }

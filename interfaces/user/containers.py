@@ -158,7 +158,7 @@ async def query_container_statuses(
     responses=api_responses("成功", 200, 400, 403, 502),
 )
 async def list_user_container_files(user_id: str) -> ContainerFilesResponse:
-    """查询指定用户的全部文件分享链接。"""
+    """查询指定用户的全部文件分享链接。此接口不做身份认证，返回结果包含敏感信息。"""
     views = await container.list_user_container_files(user_id)
     return ContainerFilesResponse(
         containers=[

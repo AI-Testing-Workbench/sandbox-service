@@ -22,4 +22,5 @@ __all__ = [
     "git_credentials",
     "git_sessions",
     "git_api",
+    "data",
 ]

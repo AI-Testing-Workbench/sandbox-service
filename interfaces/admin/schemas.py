@@ -200,6 +200,7 @@ class AdminCreateContainerResponse(BaseModel):
 
     container_id: str = Field(description="云端沙箱 容器 ID")
     service_id: str = Field(description="云端沙箱 服务 ID")
+    image: str = Field(description="完整镜像名称")
     type: str = Field(
         default=ContainerType.TESTAGENT_CLOUD.value,
         description="云端沙箱类型：testagent_cloud / testagent_cloud_chrome / autotest_cloud",
@@ -210,6 +211,7 @@ class AdminCreateContainerResponse(BaseModel):
     )
     status: str = Field(description="云端沙箱状态")
     endpoint: Optional[str] = Field(default=None, description="云端沙箱 SSH 访问端点")
+    created_at: str = Field(description="云端沙箱创建时间")
     started_at: Optional[str] = Field(default=None, description="云端沙箱启动时间")
     expires_at: Optional[str] = Field(default=None, description="云端沙箱预计删除时间")
     cpu_usage: Optional[float] = Field(default=None, description="云端沙箱 CPU 使用率")
@@ -217,7 +219,6 @@ class AdminCreateContainerResponse(BaseModel):
     auto_test_id: str | None = Field(description="自动化跑批 auto_test_id")
     source_business_id: str | None = Field(description="自动化跑批 source_business_id")
     task_type: int | None = Field(description="自动化跑批 task_type")
-    image: str = Field(description="完整镜像名称")
     user_id: str = Field(description="用户 ID")
     api_url: Optional[str] = Field(default=None, description="云端沙箱中 TestAgent 的 API 地址")
     api_token: str = Field(default="", description="云端沙箱中 TestAgent 的 API Token")
@@ -226,7 +227,6 @@ class AdminCreateContainerResponse(BaseModel):
     gitee_repository: str = Field(description="码云仓库")
     gitee_branch: Optional[str] = Field(default=None, description="码云分支，未设置时为空")
     gitee_url: str = Field(description="码云仓库地址")
-    created_at: str = Field(description="云端沙箱创建时间")
     expiration_hours: int = Field(description="云端沙箱运行时长，单位小时")
     authorize_general_account: bool = Field(description="是否授权通用码云账户登录")
     deleted_at: Optional[str] = Field(default=None, description="业务删除时间，未业务删除时为空")

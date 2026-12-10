@@ -52,6 +52,7 @@ def _identity_contains(session: AsyncSession, model: type[object], key: str) -> 
 __all__ = [
     "ContainerRepository",
     "GiteeUrlHistoryRepository",
+    "HistoryRepository",
     "SettingsRepository",
     "WhitelistUserRepository",
     "AdminUserRepository",
@@ -417,6 +418,20 @@ class GiteeUrlHistoryRepository:
             select(GiteeUrlHistoryRow)
             .where(GiteeUrlHistoryRow.user_id == user_id)
             .order_by(GiteeUrlHistoryRow.id.desc())
+        )
+        return list(rows)
+
+
+class HistoryRepository:
+    """`history` 容器生命周期历史表数据访问。"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def list_all(self) -> list[HistoryRow]:
+        """Return all history rows ordered by their primary key."""
+        rows = await self._session.scalars(
+            select(HistoryRow).order_by(HistoryRow.service_id.asc())
         )
         return list(rows)
 
