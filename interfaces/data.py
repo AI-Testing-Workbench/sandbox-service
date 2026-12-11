@@ -29,7 +29,7 @@ class HistoryRecordResponse(BaseModel):
 
 
 router = APIRouter(
-    prefix="/data",
+    prefix="/admin/data",
     tags=["管理员 API (数据透视)"],
     dependencies=[Depends(require_admin_access)],
     responses=admin_router_responses(),
