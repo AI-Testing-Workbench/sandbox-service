@@ -55,8 +55,10 @@ _LOG_LEVELS: tuple[str, ...] = ("DEBUG", "INFO", "WARNING", "ERROR")
 
 # 容器创建限制
 CONTAINER_CREATE_LIMIT_MODES: tuple[str, ...] = ("user", "repository")
-#: 容器创建限制模式可取值
+#: 容器创建限制模式
 ContainerCreateLimitMode = Literal["user", "repository"]
+# 沙盒服务运行模式
+DeploymentEnvironment = Literal["prod", "test"]
 
 
 class ConfigError(Exception):
@@ -89,6 +91,8 @@ class Constants(Enum):
 class Settings:
     """加载并校验后的运行配置（v4 §5.1）。"""
 
+    #: 实例部署模式，用于隔离卷路径和远端来源标记
+    deployment_env: DeploymentEnvironment
     #: OpenSandbox 服务地址（必填）
     opensandbox_url: str
     #: OpenSandbox 认证 Key；未设置则不发送
@@ -316,6 +320,12 @@ def _float(
     return value
 
 
+_deployment_env = cast(DeploymentEnvironment, _string("DEPLOYMENT_ENV"))
+if _deployment_env not in ("prod", "test"):
+    raise ConfigError(
+        f"环境变量 {_ENV_PREFIX}DEPLOYMENT_ENV 仅允许 prod / test，当前值: {_deployment_env!r}"
+    )
+
 _create_limit_mode = cast(ContainerCreateLimitMode, _string("CONTAINER_CREATE_LIMIT_MODE"))
 if _create_limit_mode not in CONTAINER_CREATE_LIMIT_MODES:
     raise ConfigError(
@@ -367,6 +377,7 @@ else:
     _filebrowser_enabled = True
 
 settings: Settings = Settings(
+    deployment_env=_deployment_env,
     opensandbox_url=_string("OPENSANDBOX_URL"),
     opensandbox_api_key=_string_or_none("OPENSANDBOX_API_KEY"),
     container_create_limit_mode=_create_limit_mode,

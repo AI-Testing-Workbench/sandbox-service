@@ -161,6 +161,7 @@ _create_lock = asyncio.Lock()
 #: 恢复与 Scheduler 物理清理共用的生命周期临界区（单实例部署）
 _lifecycle_lock = asyncio.Lock()
 _SOURCE_METADATA_KEY = "testagent-cloud"
+_TEST_SOURCE_METADATA_KEY = "testagent-cloud-test"
 _SOURCE_METADATA_VALUE = "true"
 _CONTAINER_TYPE_METADATA_KEY = "container-type"
 _TESTAGENT_CLOUD_TYPE_METADATA_KEY = "testagent-cloud-type"
@@ -168,6 +169,15 @@ _CONTAINER_START_WAIT_TIMEOUT_SECONDS = 120.0
 _CONTAINER_START_POLL_INTERVAL_SECONDS = 0.25
 #: 镜像内 noVNC/websockify 监听端口（tscode-server 镜像内固定 6080）
 NOVNC_PORT = 6080
+
+
+def _instance_source_metadata() -> dict[str, str]:
+    key = (
+        _TEST_SOURCE_METADATA_KEY
+        if settings.deployment_env == "test"
+        else _SOURCE_METADATA_KEY
+    )
+    return {key: _SOURCE_METADATA_VALUE}
 
 
 # noinspection HttpUrlsUsage
@@ -680,7 +690,7 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
       `TESTAGENT_CLOUD_GITEE_BRANCH`（为空也注入空值）
       及 `TESTAGENT_CLOUD_AUTHORIZE_GENERAL_ACCOUNT`（true/false），并注入
       `PIP_INDEX_URL` / `NPM_CONFIG_REGISTRY` 代理源；CPU / 内存可选覆盖默认资源限制。
-      OpenSandbox metadata 额外注入 `testagent-cloud=true`（来源识别）与
+      OpenSandbox metadata 额外注入当前实例的来源标记与
       `container-type=<type>`、`testagent-cloud-type=<type>`（类型识别）。
     - 类型：`testagent_cloud` 只起 SSH；
       `testagent_cloud_chrome` 与 `autotest_cloud` 额外注入
@@ -763,7 +773,6 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
         if settings.filebrowser_enabled:
             try:
                 volume_plan = build_volume_path_plan(params.user_id, service_id)
-                assert volume_plan is not None
                 app_share_path = next(
                     (
                         mount.filebrowser_path
@@ -1042,6 +1051,7 @@ async def _prepare_container_replacement(
     """在写入 Stop 意图前解析并校验全部替换参数。"""
     if not params.user_id or not params.user_id.strip():
         raise InvalidArgumentError("user_id 不能为空")
+    ensure_user_not_blacklisted(params.user_id)
     _validate_resource_overrides(params)
 
     async with session_scope() as session:
@@ -1198,7 +1208,7 @@ def _sandbox_create_kwargs(
         "env": env,
         "metadata": {
             "name": name,
-            _SOURCE_METADATA_KEY: _SOURCE_METADATA_VALUE,
+            **_instance_source_metadata(),
             _CONTAINER_TYPE_METADATA_KEY: container_type,
             _TESTAGENT_CLOUD_TYPE_METADATA_KEY: container_type,
         },
@@ -1269,7 +1279,7 @@ async def _cleanup_failed_remote_create(container_name: str) -> None:
     try:
         remote_ids = await client.list_container_ids(
             metadata={
-                _SOURCE_METADATA_KEY: _SOURCE_METADATA_VALUE,
+                **_instance_source_metadata(),
                 "name": container_name,
             }
         )
@@ -2592,9 +2602,7 @@ async def _list_orphan_container_ids_locked() -> list[str]:
     """在 `_create_lock` 内查询并返回孤儿 ID。"""
     try:
         remote_ids = await get_opensandbox_client().list_container_ids(
-            metadata={
-                _SOURCE_METADATA_KEY: _SOURCE_METADATA_VALUE,
-            }
+            metadata=_instance_source_metadata()
         )
     except Exception as exc:
         _raise_backend_service_error("查询孤儿容器", exc)

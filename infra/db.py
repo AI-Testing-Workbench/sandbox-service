@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, cast
 from uuid import uuid4
 
 from sqlalchemy import create_engine
@@ -30,7 +30,7 @@ __all__ = [
     "session_scope",
 ]
 
-_db_path = Constants.DB_PATH.value
+_db_path: str = cast(str, Constants.DB_PATH.value)
 
 if _db_path != ":memory:":
     Path(_db_path).parent.mkdir(parents=True, exist_ok=True)

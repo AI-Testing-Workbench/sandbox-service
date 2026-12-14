@@ -17,7 +17,7 @@ __all__ = [
 ]
 
 
-BLACKLISTED_USER_IDS = frozenset({"filebrowser"})
+BLACKLISTED_USER_IDS = frozenset({"filebrowser", "test"})
 
 
 def is_blacklisted(user_id: Optional[str]) -> bool:

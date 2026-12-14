@@ -449,6 +449,8 @@ http:
 
 在项目根目录执行 `docker compose up -d`
 
+对于测试环境，执行 `docker compose -f compose.test.yaml up -d`
+
 如果没有修改默认的映射端口，则访问 `http://localhost:8080/docs` 查看 API 文档，
 鉴权密码在 `compose.yaml` 中设置。
 

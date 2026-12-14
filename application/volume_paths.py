@@ -6,6 +6,7 @@ import posixpath
 from dataclasses import dataclass
 from typing import Literal
 
+from config import settings
 from infra.opensandbox.types import SandboxVolume
 
 __all__ = [
@@ -78,7 +79,11 @@ def build_volume_path_plan(
     _validate_path_segment(user_id, "user_id")
     _validate_path_segment(service_id, "service_id")
 
-    user_path = f"/{user_id}"
+    user_path = (
+        posixpath.join("/test", user_id)
+        if settings.deployment_env == "test"
+        else f"/{user_id}"
+    )
     service_path = posixpath.join(user_path, service_id)
     mount_paths: list[MountPathPlan] = []
     directory_paths: list[str] = [user_path, service_path]

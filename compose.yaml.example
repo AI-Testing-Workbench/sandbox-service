@@ -5,6 +5,9 @@ services:
     image: sandbox-service:latest
 
     environment:
+      # 沙盒服务运行模式，可选 prod 或 test
+      TA_SS_DEPLOYMENT_ENV: prod
+
       # OpenSandbox 服务地址
       TA_SS_OPENSANDBOX_URL: http://host.docker.internal:8000
       # OpenSandbox 认证 Key (可选，留空以无认证访问 OpenSandbox 服务)

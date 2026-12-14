@@ -62,10 +62,36 @@ async def _delete_legacy_backends(container_ids: list[str]) -> None:
     """Delete pre-revision-8 business-deleted backends outside the DB transaction."""
     if not container_ids:
         return
+    from config import settings
     from infra.opensandbox.client import OpenSandboxClient, SandboxNotFoundError
 
     client = OpenSandboxClient()
+    source_key = (
+        "testagent-cloud-test"
+        if settings.deployment_env == "test"
+        else "testagent-cloud"
+    )
+    other_key = (
+        "testagent-cloud"
+        if settings.deployment_env == "test"
+        else "testagent-cloud-test"
+    )
+    own_ids = set(await client.list_container_ids(metadata={source_key: "true"}))
+    other_ids = set(await client.list_container_ids(metadata={other_key: "true"}))
+    ids_to_delete: list[str] = []
     for container_id in container_ids:
+        if container_id in own_ids and container_id not in other_ids:
+            ids_to_delete.append(container_id)
+            continue
+        try:
+            await client.get_status(container_id)
+        except SandboxNotFoundError:
+            continue
+        raise RuntimeError(
+            f"revision 8 拒绝清理来源标记不属于当前实例的后端: {container_id}"
+        )
+
+    for container_id in ids_to_delete:
         try:
             await client.delete(container_id)
         except SandboxNotFoundError:

@@ -60,6 +60,7 @@ def upgrade() -> None:
     if not settings.filebrowser_enabled:
         return
 
+    from application.volume_paths import build_volume_path_plan
     from infra.filebrowser import FileBrowserClient, FileBrowserNotFoundError
 
     bind = op.get_bind()
@@ -68,7 +69,8 @@ def upgrade() -> None:
         text("SELECT container_id, user_id, service_id FROM containers")
     ).mappings()
     for row in rows:
-        path = f"/{row['user_id']}/{row['service_id']}/app"
+        plan = build_volume_path_plan(row["user_id"], row["service_id"])
+        path = f"{plan.service_path}/app"
         try:
             resource = client.get_resource(path)
         except FileBrowserNotFoundError:

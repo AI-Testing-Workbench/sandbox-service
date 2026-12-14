@@ -247,6 +247,7 @@ work/
 tests/
 
 data/
+data-test/
 temp/
 
 .env.example
@@ -254,5 +255,6 @@ temp/
 .dockerignore
 .gitignore
 compose.yaml
+compose.test.yaml
 compose.yaml.example
 Dockerfile

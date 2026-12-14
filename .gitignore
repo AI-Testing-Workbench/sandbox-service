@@ -168,6 +168,8 @@ work/
 tests/
 
 data/
+data-test/
 temp/
 
 compose.yaml
+compose.test.yaml

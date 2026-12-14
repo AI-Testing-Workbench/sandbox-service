@@ -145,6 +145,14 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(apps: FastAPI):
         _ = apps
+        if settings.deployment_env == "test" and settings.filebrowser_enabled:
+            from application.container import get_filebrowser_client
+            from application.volume_storage import ensure_test_root_directory
+
+            await asyncio.to_thread(
+                ensure_test_root_directory,
+                get_filebrowser_client(),
+            )
         await init_db()
         scheduler_task = asyncio.create_task(run_loop(), name="sandbox-scheduler")
         try:

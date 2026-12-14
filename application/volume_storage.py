@@ -7,7 +7,11 @@ from dataclasses import dataclass
 from typing import Optional
 
 from domain.errors import VolumePathConflictError
-from infra.filebrowser import FileBrowserClient, FileBrowserNotFoundError
+from infra.filebrowser import (
+    FileBrowserClient,
+    FileBrowserConflictError,
+    FileBrowserNotFoundError,
+)
 
 from application.volume_paths import VolumePathPlan
 
@@ -15,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "PreparedVolumeDirectories",
+    "ensure_test_root_directory",
     "prepare_volume_directories",
     "rollback_volume_directories",
 ]
@@ -27,6 +32,22 @@ class PreparedVolumeDirectories:
     plan: VolumePathPlan
     user_path_created: bool
     service_path_created: bool
+
+
+def ensure_test_root_directory(client: FileBrowserClient) -> None:
+    """Ensure the test instance has an isolated FileBrowser root directory."""
+    resource = _get_resource(client, "/test")
+    if resource is not None:
+        if not resource.is_directory:
+            raise VolumePathConflictError("FileBrowser /test 路径不是目录")
+        return
+
+    try:
+        client.create_directory("/test")
+    except FileBrowserConflictError as exc:
+        resource = _get_resource(client, "/test")
+        if resource is None or not resource.is_directory:
+            raise VolumePathConflictError("FileBrowser /test 路径不是目录") from exc
 
 
 def prepare_volume_directories(
