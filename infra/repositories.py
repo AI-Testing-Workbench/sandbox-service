@@ -209,20 +209,26 @@ class ContainerRepository:
         result = await self._session.execute(stmt)
         return int(result.scalar_one())
 
-    async def count_active_non_admin_containers(self) -> int:
-        """Count non-deleted containers whose owners are not administrators.
-
-        Explicit whitelist membership does not affect this count.
-        """
+    async def count_active_quota_containers(self) -> int:
+        """Count non-deleted containers that consume the ordinary-user quota."""
         admin_user_exists = (
             select(AdminUserRow.user_id)
             .where(AdminUserRow.user_id == Container.user_id)
             .exists()
         )
+        whitelist_user_exists = (
+            select(WhitelistUserRow.user_id)
+            .where(WhitelistUserRow.user_id == Container.user_id)
+            .exists()
+        )
         stmt = (
             select(func.count())
             .select_from(Container)
-            .where(Container.deleted_at.is_(None), ~admin_user_exists)
+            .where(
+                Container.deleted_at.is_(None),
+                ~admin_user_exists,
+                ~whitelist_user_exists,
+            )
         )
         result = await self._session.execute(stmt)
         return int(result.scalar_one())
