@@ -301,7 +301,6 @@ async def delete_failed_containers() -> list[str]:
 # ---------------------------------------------------------------------------
 async def _retry_pending_remote_delete(
     container_id: str,
-    repo: ContainerRepository,
 ) -> None:
     """重试持久化的远端删除意图；失败时保留意图供下一轮重试。"""
     client = _container.get_opensandbox_client()
@@ -317,7 +316,8 @@ async def _retry_pending_remote_delete(
             exc,
         )
         return
-    await repo.clear_stop_intent(container_id)
+    async with session_scope() as session:
+        await ContainerRepository(session).clear_stop_intent(container_id)
 
 
 async def purge_containers() -> list[str]:
@@ -325,32 +325,32 @@ async def purge_containers() -> list[str]:
 
     - `retention_hours <= 0` 时远端仍删除，但数据库记录和卷不自动清理。
     - 物理删除前在事务内二次核对 `deleted_at`（若已被管理 API 恢复/清除则跳过），
-      并在同一事务内执行外部删除与记录删除，借助 SQLite 写锁与管理 API 恢复互斥，避免竞争。
+      远端删除和卷操作期间不持有数据库事务；同服务生命周期锁与最终事务复核保护恢复竞争。
     - 保留期内后端缺失不得提前清理本地记录或卷。
     - 返回本次物理删除的容器 ID 列表。
     """
     retention_hours = settings.container_retention_hours
     purged: list[str] = []
 
-    # 只收集候选 ID；每个候选在生命周期锁内用新事务重新读取。
+    # Only collect stable service/container identities; re-read under each service lock.
     async with session_scope() as session:
-        candidate_ids = [
-            row.container_id
+        candidates = [
+            (row.service_id, row.container_id)
             for row in await ContainerRepository(session).list_all()
             if row.deleted_at is not None
         ]
 
-    for container_id in candidate_ids:
-        async with _container.lifecycle_guard():
+    for service_id, container_id in candidates:
+        async with _container.lifecycle_guard(service_id):
             async with session_scope() as session:
-                repo = ContainerRepository(session)
                 # 新 Session 避免复用首轮扫描的 identity map 快照。
-                current = await repo.get(container_id)
-                if current is None:
+                current = await ContainerRepository(session).get(container_id)
+                if current is None or current.service_id != service_id:
                     continue
                 if current.deleted_at is None:
                     continue
                 purge_due = False
+                retry_pending = False
                 if retention_hours > 0:
                     try:
                         deadline = datetime.fromisoformat(current.deleted_at) + timedelta(
@@ -361,49 +361,63 @@ async def purge_containers() -> list[str]:
                         logger.exception("物理保留时间字段非法，保留本地记录: %s", container_id)
 
                 if not purge_due:
-                    if current.stop_at is not None:
-                        # A prior business-delete request may have been interrupted
-                        # after persisting intent but before the remote Delete.
-                        await _retry_pending_remote_delete(container_id, repo)
-                    continue
-
-                is_failed = (
-                    isinstance(current.git_fin_status, str)
-                    and current.git_fin_status.startswith("failed_")
-                )
-                if current.expiration_hours == 0 and not is_failed:
-                    if current.stop_at is not None:
-                        # Finish a persisted remote Delete intent, but retain the
-                        # zero-expiration service row and its volume indefinitely.
-                        await _retry_pending_remote_delete(container_id, repo)
-                    continue
-
-                # At retention expiry, remote absence is idempotent success and
-                # the service's volume/record may finally be removed.
-                client = _container.get_opensandbox_client()
-                try:
-                    await client.delete(container_id)
-                except SandboxNotFoundError:
-                    pass
-                except OpenSandboxError as exc:
-                    logger.error("物理删除失败 %s: %s", container_id, exc)
-                    continue
-                except Exception as exc:  # noqa: BLE001
-                    logger.error(
-                        "物理删除失败 %s: %s: %s",
-                        container_id,
-                        type(exc).__name__,
-                        exc,
+                    retry_pending = current.stop_at is not None
+                else:
+                    is_failed = (
+                        isinstance(current.git_fin_status, str)
+                        and current.git_fin_status.startswith("failed_")
                     )
-                    continue
-                await _container.cleanup_volume_for_container(
-                    current.user_id,
-                    current.service_id,
-                    current.file_share_key,
+                    if current.expiration_hours == 0 and not is_failed:
+                        # Finish a persisted Delete intent but retain this record forever.
+                        retry_pending = current.stop_at is not None
+                        purge_due = False
+                    else:
+                        user_id = current.user_id
+                        file_share_key = current.file_share_key
+
+            if retry_pending:
+                # A prior business delete may have been interrupted after persisting
+                # intent. Do not hold a database transaction during the remote call.
+                await _retry_pending_remote_delete(container_id)
+                continue
+            if not purge_due:
+                continue
+
+            # At retention expiry, remote absence is idempotent success and the
+            # service volume/record may be removed. No DB transaction spans I/O.
+            client = _container.get_opensandbox_client()
+            try:
+                await client.delete(container_id)
+            except SandboxNotFoundError:
+                pass
+            except OpenSandboxError as exc:
+                logger.error("物理删除失败 %s: %s", container_id, exc)
+                continue
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    "物理删除失败 %s: %s: %s",
+                    container_id,
+                    type(exc).__name__,
+                    exc,
                 )
+                continue
+            await _container.cleanup_volume_for_container(
+                user_id,
+                service_id,
+                file_share_key,
+            )
+            async with session_scope() as session:
+                repo = ContainerRepository(session)
+                latest = await repo.get(container_id)
+                if (
+                    latest is None
+                    or latest.service_id != service_id
+                    or latest.deleted_at is None
+                ):
+                    continue
                 await repo.delete(container_id)
-                _discard_cached_status(container_id)
-                purged.append(container_id)
+            _discard_cached_status(container_id)
+            purged.append(container_id)
     if purged:
         logger.info("物理删除检查: 物理删除 %d 个", len(purged))
     return purged
@@ -423,19 +437,22 @@ async def refresh_status_cache() -> None:
     """
     async with session_scope() as session:
         rows = await ContainerRepository(session).list_active()
-    updates: dict[str, CachedRuntimeStatus] = {}
-    update_versions: dict[str, int] = {}
     failed_count = 0
+    published_count = 0
     for row in rows:
         with _status_cache_lock:
             cache_version = _cache_versions.get(row.container_id, 0)
             previous_runtime = _runtime_cache.get(row.container_id)
-        # 首轮扫描后重新确认记录仍活跃，并与业务删除/恢复串行化；否则旧快照
+        # 首轮扫描后重新确认记录仍活跃，并与同服务生命周期操作串行化；否则旧快照
         # 可能在业务删除后继续访问远端，甚至把已删除记录重新写入状态缓存。
-        async with _container.lifecycle_guard():
+        async with _container.lifecycle_guard(row.service_id):
             async with session_scope() as session:
                 current = await ContainerRepository(session).get(row.container_id)
-            if current is None or current.deleted_at is not None:
+            if (
+                current is None
+                or current.service_id != row.service_id
+                or current.deleted_at is not None
+            ):
                 continue
             current_git_fin_status = getattr(current, "git_fin_status", None)
             runtime: Optional[CachedRuntimeStatus]
@@ -510,6 +527,53 @@ async def refresh_status_cache() -> None:
                         False,
                         True,
                     )
+
+            if runtime is not None and not missing:
+                resolved_status = resolve_container_status(
+                    current_git_fin_status,
+                    runtime.status,
+                )
+                updated_runtime = CachedRuntimeStatus(
+                    status=resolved_status,
+                    endpoint=runtime.endpoint,
+                    api_url=runtime.api_url,
+                    started_at=runtime.started_at,
+                    git_fin_status=get_public_git_fin_status(current_git_fin_status),
+                    cpu_usage=runtime.cpu_usage,
+                    memory_usage=runtime.memory_usage,
+                    runtime_status=runtime.runtime_status,
+                    metrics_sampled_at=runtime.metrics_sampled_at,
+                    novnc_url=runtime.novnc_url,
+                )
+                with _status_cache_lock:
+                    current_version = _cache_versions.get(row.container_id, 0)
+                    if current_version == cache_version:
+                        should_publish = True
+                        transition = _transition_targets.get(row.container_id)
+                        if transition is not None and transition[0] == cache_version:
+                            target = transition[1]
+                            if (
+                                target is ContainerStatus.STOPPED
+                                and updated_runtime.status is ContainerStatus.RUNNING
+                            ):
+                                should_publish = False
+                            if (
+                                target is ContainerStatus.RUNNING
+                                and updated_runtime.status is ContainerStatus.STOPPED
+                            ):
+                                should_publish = False
+                            if (
+                                should_publish
+                                and (
+                                    updated_runtime.status is target
+                                    or updated_runtime.status is ContainerStatus.FAILED
+                                )
+                            ):
+                                _transition_targets.pop(row.container_id, None)
+                        if should_publish:
+                            _status_cache[row.container_id] = updated_runtime.status
+                            _runtime_cache[row.container_id] = updated_runtime
+                            published_count += 1
         if missing:
             # noinspection broad-exception
             try:
@@ -519,69 +583,32 @@ async def refresh_status_cache() -> None:
             # Keep the record and volume for the normal retention lifecycle.
             _discard_cached_status(row.container_id)
             continue
-        if runtime is None:
-            continue
-        resolved_status = resolve_container_status(
-            current_git_fin_status,
-            runtime.status,
-        )
-        updated_runtime: CachedRuntimeStatus = CachedRuntimeStatus(
-            status=resolved_status,
-            endpoint=runtime.endpoint,
-            api_url=runtime.api_url,
-            started_at=runtime.started_at,
-            git_fin_status=get_public_git_fin_status(current_git_fin_status),
-            cpu_usage=runtime.cpu_usage,
-            memory_usage=runtime.memory_usage,
-            runtime_status=runtime.runtime_status,
-            metrics_sampled_at=runtime.metrics_sampled_at,
-            novnc_url=runtime.novnc_url,
-        )
-        updates[row.container_id] = updated_runtime
-        update_versions[row.container_id] = cache_version
         failed_count += int(failed)
-    # A replacement may change container_id after the scan snapshot. Take the
-    # current active ID set under the same lifecycle lock before pruning caches.
-    async with _container.lifecycle_guard():
-        async with session_scope() as session:
-            latest_active_ids = {
-                row.container_id
-                for row in await ContainerRepository(session).list_active()
-            }
-        with _status_cache_lock:
-            published_updates: dict[str, CachedRuntimeStatus] = {}
-            for container_id, cached_runtime in updates.items():
-                # A lifecycle action may have completed while this refresh was
-                # reading the remote state. Never publish that stale result over
-                # the pending transition created by the action.
-                if _cache_versions.get(container_id, 0) != update_versions[container_id]:
-                    continue
-                transition = _transition_targets.get(container_id)
-                if transition is not None and transition[0] == update_versions[container_id]:
-                    target = transition[1]
-                    if target is ContainerStatus.STOPPED and cached_runtime.status is ContainerStatus.RUNNING:
-                        continue
-                    if target is ContainerStatus.RUNNING and cached_runtime.status is ContainerStatus.STOPPED:
-                        continue
-                    if cached_runtime.status is target or cached_runtime.status is ContainerStatus.FAILED:
-                        _transition_targets.pop(container_id, None)
-                _status_cache[container_id] = cached_runtime.status
-                _runtime_cache[container_id] = cached_runtime
-                published_updates[container_id] = cached_runtime
-            stale = [
-                cid
-                for cid in set(_status_cache) | set(_runtime_cache)
-                if cid not in latest_active_ids
-            ]
-            for cid in stale:
-                _cache_versions[cid] = _cache_versions.get(cid, 0) + 1
-                _transition_targets.pop(cid, None)
-                _status_cache.pop(cid, None)
-                _runtime_cache.pop(cid, None)
+    # Snapshot cache versions before reading active IDs. If a lifecycle action
+    # changes a cache after this point, the stale-ID sweep must leave it alone.
+    with _status_cache_lock:
+        versions_before_prune = dict(_cache_versions)
+    async with session_scope() as session:
+        latest_active_ids = {
+            row.container_id
+            for row in await ContainerRepository(session).list_active()
+        }
+    with _status_cache_lock:
+        stale = [
+            cid
+            for cid in set(_status_cache) | set(_runtime_cache)
+            if cid not in latest_active_ids
+            and _cache_versions.get(cid, 0) == versions_before_prune.get(cid, 0)
+        ]
+        for cid in stale:
+            _cache_versions[cid] = _cache_versions.get(cid, 0) + 1
+            _transition_targets.pop(cid, None)
+            _status_cache.pop(cid, None)
+            _runtime_cache.pop(cid, None)
     if rows or stale:
         logger.info(
             "状态刷新: 更新 %d 个容器状态，更新失败 %d 个，清理 %d 个失效项",
-            len(published_updates),
+            published_count,
             failed_count,
             len(stale),
         )

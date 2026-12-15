@@ -15,9 +15,10 @@ import asyncio
 import logging
 import math
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -26,6 +27,7 @@ from typing import (
     Callable,
     NoReturn,
     Optional,
+    TypeVar,
     cast,
 )
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -158,8 +160,8 @@ _TZ = ZoneInfo(Constants.TIMEZONE.value)
 
 #: 创建限制临界区互斥（单实例部署，配合 SQLite 单写者保证原子性，v4 §13.1/§11.2）
 _create_lock = asyncio.Lock()
-#: 恢复与 Scheduler 物理清理共用的生命周期临界区（单实例部署）
-_lifecycle_lock = asyncio.Lock()
+#: Lifecycle policy updates are coordinated separately and never held across remote I/O.
+_lifecycle_policy_lock = asyncio.Lock()
 _SOURCE_METADATA_KEY = "testagent-cloud"
 _TEST_SOURCE_METADATA_KEY = "testagent-cloud-test"
 _SOURCE_METADATA_VALUE = "true"
@@ -169,6 +171,80 @@ _CONTAINER_START_WAIT_TIMEOUT_SECONDS = 120.0
 _CONTAINER_START_POLL_INTERVAL_SECONDS = 1.0
 #: 镜像内 noVNC/websockify 监听端口（tscode-server 镜像内固定 6080）
 NOVNC_PORT = 6080
+
+
+@dataclass
+class _KeyedLockEntry:
+    lock: asyncio.Lock
+    references: int = 0
+
+
+class _KeyedLockPool:
+    """Event-loop-local keyed locks reclaimed after holders and waiters leave."""
+
+    def __init__(self) -> None:
+        self._entries: dict[str, _KeyedLockEntry] = {}
+
+    @asynccontextmanager
+    async def hold(self, key: str) -> AsyncIterator[None]:
+        entry = self._entries.get(key)
+        if entry is None:
+            entry = _KeyedLockEntry(asyncio.Lock())
+            self._entries[key] = entry
+        entry.references += 1
+
+        acquired = False
+        try:
+            await entry.lock.acquire()
+            acquired = True
+            yield
+        finally:
+            if acquired:
+                entry.lock.release()
+            entry.references -= 1
+            if entry.references == 0 and self._entries.get(key) is entry:
+                self._entries.pop(key, None)
+
+
+_service_lifecycle_locks = _KeyedLockPool()
+_user_volume_locks = _KeyedLockPool()
+
+
+@asynccontextmanager
+async def _user_directory_guard(*user_ids: str) -> AsyncIterator[None]:
+    async with AsyncExitStack() as stack:
+        for user_id in sorted({value for value in user_ids if value}):
+            await stack.enter_async_context(_user_volume_locks.hold(user_id))
+        yield
+
+
+_VolumeOperationResult = TypeVar("_VolumeOperationResult")
+
+
+async def _run_volume_io(
+    user_ids: tuple[str, ...],
+    operation: Callable[..., _VolumeOperationResult],
+    *args: Any,
+    **kwargs: Any,
+) -> _VolumeOperationResult:
+    """Run FileBrowser work under user locks and retain them until worker exit."""
+    async with _user_directory_guard(*user_ids):
+        call = partial(operation, *args, **kwargs)
+        worker = asyncio.create_task(asyncio.to_thread(call))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            while not worker.done():
+                # noinspection broad-exception
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not worker.cancelled():
+                worker.exception()
+            raise
 
 
 def _instance_source_metadata() -> dict[str, str]:
@@ -325,27 +401,28 @@ async def fetch_runtime_snapshot(
 
 
 @asynccontextmanager
-async def lifecycle_guard() -> AsyncIterator[None]:
-    """串行化业务恢复与物理清理，避免两者对同一记录产生竞态。"""
-    async with _lifecycle_lock:
+async def lifecycle_guard(service_id: str) -> AsyncIterator[None]:
+    """Serialize conflicting operations for one stable service identity."""
+    async with _service_lifecycle_locks.hold(service_id):
         yield
 
 
 async def mark_missing_container_business_deleted(container_id: str) -> bool:
     """将意外缺失的活跃远端容器标记为业务删除并保留记录和卷。"""
-    service_id: Optional[str] = None
-    async with lifecycle_guard():
+    async with session_scope() as session:
+        candidate = await ContainerRepository(session).get(container_id)
+    if candidate is None:
+        return False
+    service_id = candidate.service_id
+    async with lifecycle_guard(service_id):
         async with session_scope() as session:
             repo = ContainerRepository(session)
             row = await repo.get(container_id)
             if row is None or row.deleted_at is not None or row.stop_at is not None:
                 return False
-            service_id = row.service_id
             await repo.business_delete(container_id, _now_iso())
             # The missing backend already satisfies the persisted delete intent.
             await repo.clear_stop_intent(container_id)
-    if service_id is None:
-        return False
     get_git_session_store().suspend_session(service_id)
     from scheduler.lifecycle import discard_container_status
 
@@ -360,7 +437,8 @@ async def cleanup_volume_for_container(
     file_share_key: str = "",
 ) -> None:
     """在线程池执行同步 FileBrowser 清理，避免阻塞 asyncio 事件循环。"""
-    await asyncio.to_thread(
+    await _run_volume_io(
+        (user_id,),
         _cleanup_volume_for_container_sync,
         user_id,
         service_id,
@@ -783,7 +861,8 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
                 )
                 volume_client = get_filebrowser_client()
                 assert volume_client is not None
-                prepared_volume_directories = await asyncio.to_thread(
+                prepared_volume_directories = await _run_volume_io(
+                    (params.user_id,),
                     prepare_volume_directories,
                     volume_client,
                     volume_plan,
@@ -796,7 +875,8 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
                             source_user_id,
                             params.source_service_id,
                         )
-                        await asyncio.to_thread(
+                        await _run_volume_io(
+                            (source_user_id, params.user_id),
                             copy_service_volumes_best_effort,
                             volume_client,
                             source_plan,
@@ -809,13 +889,15 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
                             service_id,
                             type(exc).__name__,
                         )
-                        await asyncio.to_thread(
+                        await _run_volume_io(
+                            (params.user_id,),
                             restore_volume_directories_best_effort,
                             volume_client,
                             volume_plan,
                         )
             except Exception as exc:  # noqa: BLE001
-                await asyncio.to_thread(
+                await _run_volume_io(
+                    (params.user_id,),
                     rollback_volume_directories,
                     volume_client,
                     prepared_volume_directories,
@@ -849,7 +931,8 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
                 await _cleanup_failed_remote_create(container_name)
             finally:
                 try:
-                    await asyncio.to_thread(
+                    await _run_volume_io(
+                        (params.user_id,),
                         rollback_volume_directories,
                         volume_client,
                         prepared_volume_directories,
@@ -955,7 +1038,8 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
 
         if volume_client is not None and app_share_path is not None:
             try:
-                file_share_key = await asyncio.to_thread(
+                file_share_key = await _run_volume_io(
+                    (params.user_id,),
                     _create_file_share_for_directory,
                     volume_client,
                     app_share_path,
@@ -998,7 +1082,7 @@ async def replace_container(
     if params.source_service_id:
         raise InvalidArgumentError("不能同时使用 from 与 replace 字段")
 
-    async with lifecycle_guard():
+    async with lifecycle_guard(service_id):
         plan = await _prepare_container_replacement(service_id, params)
         client = get_opensandbox_client()
         await _persist_stop_intent(service_id, plan.previous_container_id)
@@ -1256,7 +1340,8 @@ async def _cleanup_created_container(
     finally:
         try:
             if prepared_volume_directories is not None and volume_client is not None:
-                await asyncio.to_thread(
+                await _run_volume_io(
+                    (prepared_volume_directories.plan.user_id,),
                     rollback_volume_directories,
                     volume_client,
                     prepared_volume_directories,
@@ -1596,7 +1681,7 @@ async def get_container_logs(service_id: str) -> str:
 # ---------------------------------------------------------------------------
 async def start(service_id: str) -> None:
     """启动容器；后端已被删除时按原服务记录重建。"""
-    async with lifecycle_guard():
+    async with lifecycle_guard(service_id):
         row = await _require_active_service_record(service_id)
         container_id = row.container_id
         try:
@@ -1625,7 +1710,7 @@ async def start(service_id: str) -> None:
 
 async def stop(service_id: str) -> None:
     """物理删除运行后端并保留业务记录和 PVC 卷。"""
-    async with lifecycle_guard():
+    async with lifecycle_guard(service_id):
         row = await _require_active_service_record(service_id)
         container_id = row.container_id
         await _persist_stop_intent(service_id, container_id)
@@ -1645,7 +1730,7 @@ async def stop(service_id: str) -> None:
 
 async def restart(service_id: str) -> None:
     """重启容器；仅缺失后端时重建，正常 Restart 保持原 ID。"""
-    async with lifecycle_guard():
+    async with lifecycle_guard(service_id):
         row = await _require_active_service_record(service_id)
         container_id = row.container_id
         try:
@@ -1680,16 +1765,25 @@ async def business_delete(service_id: str) -> None:
 
     已业务删除的容器再次删除一律视为不存在（404 语义，v4 §14.9 由最新约定覆盖）。
     """
-    async with lifecycle_guard():
+    async with lifecycle_guard(service_id):
         await _business_delete_locked(service_id)
 
 
 async def business_delete_if_expired(container_id: str) -> bool:
     """在生命周期锁内重检到期时间，并删除仍有效的候选服务。"""
-    async with lifecycle_guard():
+    async with session_scope() as session:
+        candidate = await ContainerRepository(session).get(container_id)
+    if candidate is None:
+        return False
+    service_id = candidate.service_id
+    async with lifecycle_guard(service_id):
         async with session_scope() as session:
             current = await ContainerRepository(session).get(container_id)
-            if current is None or current.deleted_at is not None:
+            if (
+                current is None
+                or current.service_id != service_id
+                or current.deleted_at is not None
+            ):
                 return False
             if current.expiration_hours <= 0:
                 return False
@@ -1700,18 +1794,18 @@ async def business_delete_if_expired(container_id: str) -> bool:
             except (TypeError, ValueError):
                 logger.exception("业务删除时间字段非法，跳过容器: %s", container_id)
                 return False
-            service_id = current.service_id
         return await _business_delete_locked(service_id)
 
 
 async def get_renew_settings() -> tuple[int, int]:
     """通过配置层读取自动续期设置。"""
-    return await _cfg_get_renew_settings()
+    async with _lifecycle_policy_lock:
+        return await _cfg_get_renew_settings()
 
 
 async def set_renew_settings(renew_time: int, renew_max: int) -> tuple[int, int]:
-    """在续期决策使用的同一生命周期锁下更新策略。"""
-    async with lifecycle_guard():
+    """Update renewal policy under its short-lived coordination lock."""
+    async with _lifecycle_policy_lock:
         return await _cfg_set_renew_settings(renew_time, renew_max)
 
 
@@ -1719,12 +1813,19 @@ async def get_expired_renewal_candidate(
     container_id: str,
 ) -> Optional[RenewalCandidate]:
     """查询 OpenCode 会话前重新核验容器是否符合续期条件。"""
-    async with lifecycle_guard():
-        _, renew_max = await _cfg_get_renew_settings()
-        async with session_scope() as session:
-            row = await ContainerRepository(session).get(container_id)
+    async with session_scope() as session:
+        candidate = await ContainerRepository(session).get(container_id)
+    if candidate is None:
+        return None
+    service_id = candidate.service_id
+    async with lifecycle_guard(service_id):
+        async with _lifecycle_policy_lock:
+            _, renew_max = await _cfg_get_renew_settings()
+            async with session_scope() as session:
+                row = await ContainerRepository(session).get(container_id)
             if (
                 row is None
+                or row.service_id != service_id
                 or row.deleted_at is not None
                 or row.stop_at is not None
                 or row.expiration_hours <= 0
@@ -1753,43 +1854,47 @@ async def get_expired_renewal_candidate(
 
 async def auto_renew_expired_container(candidate: RenewalCandidate) -> bool:
     """策略允许时，原子延长未变化且已到期的服务有效期。"""
-    async with lifecycle_guard():
-        renew_time, renew_max = await _cfg_get_renew_settings()
-        async with session_scope() as session:
-            repo = ContainerRepository(session)
-            row = await repo.get_by_service_id(candidate.service_id)
-            if (
-                row is None
-                or row.container_id != candidate.container_id
-                or row.created_at != candidate.created_at
-                or row.expiration_hours != candidate.expiration_hours
-                or row.renew_count != candidate.renew_count
-                or row.deleted_at is not None
-                or row.stop_at is not None
-                or row.expiration_hours <= 0
-                or row.renew_count >= renew_max
-                or (
-                    isinstance(row.git_fin_status, str)
-                    and row.git_fin_status.startswith("failed_")
-                )
-            ):
-                return False
-            try:
-                expires_at = add_hours_to_iso(row.created_at, row.expiration_hours)
-                if expires_at is None or datetime.fromisoformat(expires_at) > _now():
+    async with lifecycle_guard(candidate.service_id):
+        async with _lifecycle_policy_lock:
+            renew_time, renew_max = await _cfg_get_renew_settings()
+            async with session_scope() as session:
+                repo = ContainerRepository(session)
+                row = await repo.get_by_service_id(candidate.service_id)
+                if (
+                    row is None
+                    or row.container_id != candidate.container_id
+                    or row.created_at != candidate.created_at
+                    or row.expiration_hours != candidate.expiration_hours
+                    or row.renew_count != candidate.renew_count
+                    or row.deleted_at is not None
+                    or row.stop_at is not None
+                    or row.expiration_hours <= 0
+                    or row.renew_count >= renew_max
+                    or (
+                        isinstance(row.git_fin_status, str)
+                        and row.git_fin_status.startswith("failed_")
+                    )
+                ):
                     return False
-            except (TypeError, ValueError):
-                logger.exception("自动续期提交时发现非法时间字段: %s", candidate.container_id)
-                return False
-            return await repo.renew_expiration_if_unchanged(
-                service_id=row.service_id,
-                container_id=row.container_id,
-                created_at=row.created_at,
-                expiration_hours=row.expiration_hours,
-                renew_count=row.renew_count,
-                git_fin_status=row.git_fin_status,
-                renew_time=renew_time,
-            )
+                try:
+                    expires_at = add_hours_to_iso(row.created_at, row.expiration_hours)
+                    if expires_at is None or datetime.fromisoformat(expires_at) > _now():
+                        return False
+                except (TypeError, ValueError):
+                    logger.exception(
+                        "自动续期提交时发现非法时间字段: %s",
+                        candidate.container_id,
+                    )
+                    return False
+                return await repo.renew_expiration_if_unchanged(
+                    service_id=row.service_id,
+                    container_id=row.container_id,
+                    created_at=row.created_at,
+                    expiration_hours=row.expiration_hours,
+                    renew_count=row.renew_count,
+                    git_fin_status=row.git_fin_status,
+                    renew_time=renew_time,
+                )
 
 
 async def business_delete_failed_container(
@@ -1797,13 +1902,18 @@ async def business_delete_failed_container(
     expected_created_at: str,
 ) -> bool:
     """Recheck and delete a failed container whose creation grace period elapsed."""
-    async with lifecycle_guard():
-        if not await _cfg_get_delete_failed_container():
+    async with lifecycle_guard(service_id):
+        async with _lifecycle_policy_lock:
+            if not await _cfg_get_delete_failed_container():
+                return False
+            container_id = await _persist_business_delete_locked(
+                service_id,
+                expected_created_at=expected_created_at,
+            )
+        if container_id is None:
             return False
-        return await _business_delete_locked(
-            service_id,
-            expected_created_at=expected_created_at,
-        )
+        await _finish_business_delete(service_id, container_id)
+        return True
 
 
 async def _business_delete_locked(
@@ -1811,6 +1921,22 @@ async def _business_delete_locked(
     *,
     expected_created_at: Optional[str] = None,
 ) -> bool:
+    container_id = await _persist_business_delete_locked(
+        service_id,
+        expected_created_at=expected_created_at,
+    )
+    if container_id is None:
+        return False
+    await _finish_business_delete(service_id, container_id)
+    return True
+
+
+async def _persist_business_delete_locked(
+    service_id: str,
+    *,
+    expected_created_at: Optional[str] = None,
+) -> Optional[str]:
+    """Persist the delete decision before releasing policy coordination."""
     async with session_scope() as session:
         repo = ContainerRepository(session)
         if expected_created_at is None:
@@ -1825,10 +1951,14 @@ async def _business_delete_locked(
                 or candidate.created_at != expected_created_at
                 or not _container_creation_grace_elapsed(candidate.created_at)
             ):
-                return False
+                return None
             row = candidate
         container_id = row.container_id
         await repo.business_delete(container_id, _now_iso())
+    return container_id
+
+
+async def _finish_business_delete(service_id: str, container_id: str) -> None:
     get_git_session_store().suspend_session(service_id)
     try:
         await get_opensandbox_client().delete(container_id)
@@ -1841,7 +1971,6 @@ async def _business_delete_locked(
     from scheduler.lifecycle import discard_container_status
 
     discard_container_status(container_id)
-    return True
 
 
 def _container_creation_grace_elapsed(created_at: str) -> bool:
@@ -1864,7 +1993,7 @@ async def restore(service_id: str, expiration_hours: int) -> ContainerStatusView
     `authorize_general_account` 不重新指定，保持原值（变更 #2）。
     """
     _validate_expiration_hours(expiration_hours)
-    async with lifecycle_guard():
+    async with lifecycle_guard(service_id):
         async with session_scope() as session:
             repo = ContainerRepository(session)
             row = await _require_service_record(
@@ -2064,30 +2193,28 @@ async def _rebuild_backend(
 # ---------------------------------------------------------------------------
 async def permanent_delete(service_id: str) -> None:
     """立即删除：OpenSandbox Delete 物理删除底层容器 + 删除 SQLite 记录（v4 §11.4）。"""
-    async with lifecycle_guard():
+    async with lifecycle_guard(service_id):
         async with session_scope() as session:
-            repo = ContainerRepository(session)
             row = await _require_service_record(
-                repo,
+                ContainerRepository(session),
                 service_id,
                 include_deleted=True,
             )
             container_id = row.container_id
-            service_id = row.service_id
+            user_id = row.user_id
             file_share_key = row.file_share_key
-            try:
-                await get_opensandbox_client().delete(container_id)
-            except SandboxNotFoundError:
-                # 远端已不存在，仍需清理本地卷和记录。
-                pass
-            except Exception as exc:
-                _raise_backend_service_error("删除容器", exc)
-            await cleanup_volume_for_container(
-                row.user_id,
-                row.service_id,
-                file_share_key,
-            )
-            await repo.delete(container_id)
+        try:
+            await get_opensandbox_client().delete(container_id)
+        except SandboxNotFoundError:
+            # 远端已不存在，仍需清理本地卷和记录。
+            pass
+        except Exception as exc:
+            _raise_backend_service_error("删除容器", exc)
+        await cleanup_volume_for_container(user_id, service_id, file_share_key)
+        async with session_scope() as session:
+            current = await ContainerRepository(session).get_by_service_id(service_id)
+            if current is not None and current.container_id == container_id:
+                await ContainerRepository(session).delete(container_id)
     get_git_session_store().discard_session(service_id)
 
 
@@ -2097,7 +2224,7 @@ async def permanent_delete(service_id: str) -> None:
 async def set_expiration(service_id: str, expiration_hours: int) -> ExpirationView:
     """仅修改 `expiration_hours`，不重置 `created_at`；0 表示永不过期（v4 §14.8）。"""
     _validate_expiration_hours(expiration_hours)
-    async with lifecycle_guard():
+    async with lifecycle_guard(service_id):
         async with session_scope() as session:
             repo = ContainerRepository(session)
             row = await _require_service_record(repo, service_id)
@@ -2320,7 +2447,36 @@ async def delete_sandboxes_by_pod_names(pod_names: list[str]) -> None:
         await _ensure_container_owner_allowed_if_present(container_id)
 
     for pod_name, container_id in resolved_ids:
-        async with lifecycle_guard():
+        async with session_scope() as session:
+            initial = await ContainerRepository(session).get(container_id)
+        service_id = initial.service_id if initial is not None else None
+        if service_id is None:
+            # An in-flight create holds this lock until its DB row is committed or
+            # its remote resource is rolled back. Never classify that resource as
+            # an orphan from a transient DB gap.
+            async with _create_lock:
+                async with session_scope() as session:
+                    current = await ContainerRepository(session).get(container_id)
+                if current is None:
+                    try:
+                        await client.delete(container_id)
+                    except SandboxNotFoundError:
+                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        failed_names.append(pod_name)
+                        logger.error(
+                            "按 Pod 名称删除容器失败: %s (%s): %s: %s",
+                            pod_name,
+                            container_id,
+                            type(exc).__name__,
+                            exc,
+                        )
+                    continue
+                service_id = current.service_id
+
+        async with lifecycle_guard(service_id):
+            async with session_scope() as session:
+                current = await ContainerRepository(session).get(container_id)
             try:
                 await client.delete(container_id)
             except SandboxNotFoundError:
@@ -2336,12 +2492,12 @@ async def delete_sandboxes_by_pod_names(pod_names: list[str]) -> None:
                     exc,
                 )
                 continue
-            async with session_scope() as session:
-                repo = ContainerRepository(session)
-                row = await repo.get(container_id)
-                if row is not None:
-                    await cleanup_volume_for_container(row.user_id, row.service_id)
-                    await repo.delete(container_id)
+            if current is not None and current.service_id == service_id:
+                await cleanup_volume_for_container(current.user_id, service_id)
+                async with session_scope() as session:
+                    latest = await ContainerRepository(session).get(container_id)
+                    if latest is not None and latest.service_id == service_id:
+                        await ContainerRepository(session).delete(container_id)
 
     if invalid_names:
         raise InvalidArgumentError(
@@ -2424,7 +2580,7 @@ async def set_container_limit(
     await _cfg_set_count_limit(container_limit)
     await _cfg_set_resource_limits(cpu, memory)
     if delete_failed_container is not None:
-        async with lifecycle_guard():
+        async with _lifecycle_policy_lock:
             await _cfg_set_delete_failed_container(delete_failed_container)
     return await get_container_limit()
 
