@@ -83,6 +83,8 @@ class Constants(Enum):
     CONTAINER_TSCODE_API_PORT = 4096
     #: 管理端分页默认每页条数（SHOULD）
     DEFAULT_PAGE_SIZE = 20
+    #: 同时创建/重建 OpenSandbox 后端的进程内并发上限
+    CONTAINER_CREATE_CONCURRENCY_LIMIT = 15
     #: 系统统一时区（UTC+8）
     TIMEZONE = "Asia/Shanghai"
 

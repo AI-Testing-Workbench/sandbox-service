@@ -6,7 +6,7 @@
   孤儿容器查询与清理。
 - REST 接口仅承担必要输入/输出，不重复业务判断。
 - 运行时状态来自 OpenSandbox（不落库）；业务数据写入 SQLite。
-- 创建限制在进程内互斥锁 + 事务中执行（v4 §11.2、§6.3 语义；SQLite 单写者 + 进程互斥，单实例部署）。
+- 创建限制使用用户级互斥、进程内配额预留和短 SQLite 事务（v4 §11.2、§6.3；单实例部署）。
 """
 
 from __future__ import annotations
@@ -157,11 +157,30 @@ __all__ = [
 ]
 
 _TZ = ZoneInfo(Constants.TIMEZONE.value)
+_CleanupResult = TypeVar("_CleanupResult")
 
-#: 创建限制临界区互斥（单实例部署，配合 SQLite 单写者保证原子性，v4 §13.1/§11.2）
-_create_lock = asyncio.Lock()
+
+async def _await_shielded_cleanup(
+    awaitable: Awaitable[_CleanupResult],
+) -> _CleanupResult:
+    task = asyncio.ensure_future(awaitable)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # noinspection broad-exception
+        try:
+            await asyncio.shield(task)
+        except BaseException:
+            pass
+        raise
+
 #: Lifecycle policy updates are coordinated separately and never held across remote I/O.
 _lifecycle_policy_lock = asyncio.Lock()
+_creation_reservation_lock = asyncio.Lock()
+_creation_reservations: dict[str, _CreationReservationEntry] = {}
+_backend_creation_capacity = asyncio.Semaphore(
+    Constants.CONTAINER_CREATE_CONCURRENCY_LIMIT.value
+)
 _SOURCE_METADATA_KEY = "testagent-cloud"
 _TEST_SOURCE_METADATA_KEY = "testagent-cloud-test"
 _SOURCE_METADATA_VALUE = "true"
@@ -208,6 +227,103 @@ class _KeyedLockPool:
 
 _service_lifecycle_locks = _KeyedLockPool()
 _user_volume_locks = _KeyedLockPool()
+_user_creation_locks = _KeyedLockPool()
+
+
+@dataclass
+class _CreationReservationEntry:
+    user_id: str
+    pending_container_id: Optional[str] = None
+
+
+@dataclass
+class _CreationQuotaReservation:
+    reservation_id: Optional[str]
+    handed_off: bool = False
+    uncertain: bool = False
+
+    def mark_uncertain_locked(self, container_id: str) -> None:
+        if self.reservation_id is None:
+            return
+        entry = _creation_reservations.get(self.reservation_id)
+        if entry is not None:
+            entry.pending_container_id = container_id
+            self.uncertain = True
+
+    def handoff_locked(self) -> None:
+        if self.reservation_id is not None:
+            _creation_reservations.pop(self.reservation_id, None)
+        self.handed_off = True
+
+    async def release(self) -> None:
+        if self.handed_off or self.uncertain or self.reservation_id is None:
+            return
+        async with _creation_reservation_lock:
+            _creation_reservations.pop(self.reservation_id, None)
+        self.handed_off = True
+
+    async def resolve_uncertain(self) -> None:
+        if not self.uncertain or self.reservation_id is None:
+            return
+        async with _creation_reservation_lock:
+            _creation_reservations.pop(self.reservation_id, None)
+        self.uncertain = False
+        self.handed_off = True
+
+
+class _CreateOrphanGate:
+    """Allow concurrent creates while giving waiting orphan operations priority."""
+
+    def __init__(self) -> None:
+        self._condition = asyncio.Condition()
+        self._active_creators = 0
+        self._orphan_active = False
+        self._orphan_waiters = 0
+
+    @asynccontextmanager
+    async def creation(self) -> AsyncIterator[None]:
+        async with self._condition:
+            await self._condition.wait_for(
+                lambda: not self._orphan_active and self._orphan_waiters == 0
+            )
+            self._active_creators += 1
+        try:
+            yield
+        finally:
+            await _await_shielded_cleanup(self._leave_creation())
+
+    async def _leave_creation(self) -> None:
+        async with self._condition:
+            self._active_creators -= 1
+            self._condition.notify_all()
+
+    @asynccontextmanager
+    async def orphan_operation(self) -> AsyncIterator[None]:
+        acquired = False
+        async with self._condition:
+            self._orphan_waiters += 1
+            try:
+                await self._condition.wait_for(
+                    lambda: self._active_creators == 0 and not self._orphan_active
+                )
+                self._orphan_active = True
+                acquired = True
+            finally:
+                self._orphan_waiters -= 1
+                self._condition.notify_all()
+        try:
+            yield
+        finally:
+            if acquired:
+                await _await_shielded_cleanup(self._leave_orphan_operation())
+
+    async def _leave_orphan_operation(self) -> None:
+        async with self._condition:
+            self._orphan_active = False
+            self._condition.notify_all()
+
+
+_create_orphan_gate = _CreateOrphanGate()
 
 
 @asynccontextmanager
@@ -825,16 +941,12 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
         raise InvalidArgumentError(
             "镜像尚未推送"
         )
-    async with _create_lock:
-        async with session_scope() as session:
-            repo = ContainerRepository(session)
-            await _check_creation_limits(
-                repo,
-                params.user_id,
-                gitee_user,
-                gitee_repository,
-                params.container_type,
-            )
+    async with _creation_admission(
+        params.user_id,
+        gitee_user,
+        gitee_repository,
+        params.container_type,
+    ) as quota_reservation:
 
         git_session = get_git_session_store().create_session(
             params.user_id,
@@ -895,6 +1007,15 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
                             volume_client,
                             volume_plan,
                         )
+            except asyncio.CancelledError:
+                await _run_volume_io(
+                    (params.user_id,),
+                    rollback_volume_directories,
+                    volume_client,
+                    prepared_volume_directories,
+                )
+                get_git_session_store().discard_session(service_id)
+                raise
             except Exception as exc:  # noqa: BLE001
                 await _run_volume_io(
                     (params.user_id,),
@@ -923,79 +1044,50 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
                 volumes=volumes,
                 enable_testagent_auto_start=params.enable_testagent_auto_start,
             )
-            created = await opensandbox_client.create(image, **create_kwargs)
         except Exception as exc:
-            # 创建响应丢失但远端已完成创建时，SDK 无法提供容器 ID；使用本次唯一的
-            # metadata name 找回并回收这个无法直接寻址的远端资源。
             try:
-                await _cleanup_failed_remote_create(container_name)
+                await _run_volume_io(
+                    (params.user_id,),
+                    rollback_volume_directories,
+                    volume_client,
+                    prepared_volume_directories,
+                )
             finally:
-                try:
-                    await _run_volume_io(
-                        (params.user_id,),
-                        rollback_volume_directories,
-                        volume_client,
-                        prepared_volume_directories,
-                    )
-                finally:
-                    get_git_session_store().discard_session(service_id)
-            if _is_image_not_found_error(exc):
-                if params.image is None:
-                    raise DefaultImageNotConfiguredError(
-                        "默认镜像不存在，请联系管理员解决"
-                    ) from exc
-                raise InvalidArgumentError(
-                    "镜像不存在，请检查镜像字段或者默认镜像设置后再创建云端沙箱"
-                ) from exc
+                get_git_session_store().discard_session(service_id)
             _raise_backend_service_error("创建容器", exc)
 
-        container_id = created.container_id
-        try:
-            get_git_session_store().bind_container_id(service_id, container_id)
-        except Exception as exc:
-            await _cleanup_created_container(
-                container_id,
-                service_id,
-                prepared_volume_directories,
-                volume_client,
-            )
-            raise ExternalDependencyError("绑定 Git 初始化会话失败") from exc
-        created_at = _now_iso()
-        try:
-            async with session_scope() as session:
-                ContainerRepository(session).add(
-                    ContainerRow(
-                        container_id=container_id,
-                        service_id=service_id,
-                        user_id=params.user_id,
-                        container_type=container_type_value,
-                        gitee_url=gitee_url,
-                        gitee_user=gitee_user,
-                        gitee_repository=gitee_repository,
-                        gitee_branch=params.gitee_branch,
-                        image=image,
-                        created_at=created_at,
-                        expiration_hours=expiration_hours,
-                        renew_count=0,
-                        authorize_general_account=params.authorize_general_account is True,
-                        auto_test_id=params.auto_test_id,
-                        source_business_id=params.source_business_id,
-                        task_type=params.task_type,
-                    )
-                )
-        except Exception as exc:
-            logger.exception("容器已创建但保存数据库记录失败: %s", container_id)
-            await _cleanup_created_container(
-                container_id,
-                service_id,
-                prepared_volume_directories,
-                volume_client,
-            )
-            raise ExternalDependencyError("保存云端沙箱记录失败") from exc
+        container_id, created_at = await _create_and_register_container(
+            client=opensandbox_client,
+            image=image,
+            name=container_name,
+            create_kwargs=create_kwargs,
+            service_id=service_id,
+            params=params,
+            container_type=container_type_value,
+            gitee_url=gitee_url,
+            gitee_user=gitee_user,
+            gitee_repository=gitee_repository,
+            expiration_hours=expiration_hours,
+            prepared_volume_directories=prepared_volume_directories,
+            volume_client=volume_client,
+            quota_reservation=quota_reservation,
+        )
 
+        # The create/orphan gate was released after the durable ID registration;
+        # user serialization and the shared creation slot remain held to RUNNING.
         try:
             await _wait_for_container_running(opensandbox_client, container_id)
             get_git_session_store().mark_container_running(service_id)
+        except asyncio.CancelledError:
+            await _cleanup_created_container(
+                container_id,
+                service_id,
+                prepared_volume_directories,
+                volume_client,
+            )
+            async with session_scope() as session:
+                await ContainerRepository(session).delete(container_id)
+            raise
         except Exception as exc:  # noqa: BLE001
             await _cleanup_created_container(
                 container_id,
@@ -1018,6 +1110,16 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
                     params.user_id,
                     GitStatus.INITIALIZED,
                 )
+            except asyncio.CancelledError:
+                await _cleanup_created_container(
+                    container_id,
+                    service_id,
+                    prepared_volume_directories,
+                    volume_client,
+                )
+                async with session_scope() as session:
+                    await ContainerRepository(session).delete(container_id)
+                raise
             except Exception as exc:  # noqa: BLE001
                 logger.error("提交 Git 初始化最终状态失败: %s", type(exc).__name__)
                 await _cleanup_created_container(
@@ -1084,48 +1186,50 @@ async def replace_container(
 
     async with lifecycle_guard(service_id):
         plan = await _prepare_container_replacement(service_id, params)
-        client = get_opensandbox_client()
-        await _persist_stop_intent(service_id, plan.previous_container_id)
+        async with _backend_creation_admission(params.user_id):
+            client = get_opensandbox_client()
+            await _persist_stop_intent(service_id, plan.previous_container_id)
 
-        from scheduler.lifecycle import (
-            mark_container_start_requested,
-            mark_container_stop_requested,
-            mark_container_stopped,
-        )
-
-        mark_container_stop_requested(plan.previous_container_id)
-        try:
-            await client.delete(plan.previous_container_id)
-        except SandboxNotFoundError:
-            pass
-        except Exception as exc:  # noqa: BLE001
-            mark_container_stopped(plan.previous_container_id)
-            _raise_backend_service_error("替换容器", exc)
-
-        try:
-            new_container_id = await _rebuild_backend(
-                service_id,
-                replacement=plan,
+            from scheduler.lifecycle import (
+                mark_container_start_requested,
+                mark_container_stop_requested,
+                mark_container_stopped,
             )
-        except Exception:
-            mark_container_stopped(plan.previous_container_id)
-            raise
 
-        mark_container_start_requested(new_container_id)
-        return CreatedContainer(
-            container_id=new_container_id,
-            image=plan.image,
-            container_type=ContainerType(plan.container_type),
-            expiration_hours=(
-                plan.expiration_hours_update
-                if plan.expiration_hours_update is not None
-                else plan.expiration_hours
-            ),
-            authorize_general_account=plan.authorize_general_account,
-            created_at=plan.created_at,
-            status=ContainerStatus.RUNNING,
-            service_id=service_id,
-        )
+            mark_container_stop_requested(plan.previous_container_id)
+            try:
+                await client.delete(plan.previous_container_id)
+            except SandboxNotFoundError:
+                pass
+            except Exception as exc:  # noqa: BLE001
+                mark_container_stopped(plan.previous_container_id)
+                _raise_backend_service_error("替换容器", exc)
+
+            try:
+                new_container_id = await _rebuild_backend(
+                    service_id,
+                    replacement=plan,
+                    _creation_admitted=True,
+                )
+            except Exception:
+                mark_container_stopped(plan.previous_container_id)
+                raise
+
+            mark_container_start_requested(new_container_id)
+            return CreatedContainer(
+                container_id=new_container_id,
+                image=plan.image,
+                container_type=ContainerType(plan.container_type),
+                expiration_hours=(
+                    plan.expiration_hours_update
+                    if plan.expiration_hours_update is not None
+                    else plan.expiration_hours
+                ),
+                authorize_general_account=plan.authorize_general_account,
+                created_at=plan.created_at,
+                status=ContainerStatus.RUNNING,
+                service_id=service_id,
+            )
 
 
 async def _prepare_container_replacement(
@@ -1350,6 +1454,124 @@ async def _cleanup_created_container(
             get_git_session_store().discard_session(service_id)
 
 
+async def _create_and_register_container(
+    *,
+    client: "OpenSandboxClient",
+    image: str,
+    name: str,
+    create_kwargs: dict[str, Any],
+    service_id: str,
+    params: CreateContainerParams,
+    container_type: str,
+    gitee_url: str,
+    gitee_user: str,
+    gitee_repository: str,
+    expiration_hours: int,
+    prepared_volume_directories: Optional[PreparedVolumeDirectories],
+    volume_client: Optional[FileBrowserClient],
+    quota_reservation: _CreationQuotaReservation,
+) -> tuple[str, str]:
+    """Create and durably register one new backend before leaving orphan protection."""
+    async with _create_orphan_gate.creation():
+        try:
+            created = await client.create(image, **create_kwargs)
+        except asyncio.CancelledError:
+            try:
+                await _cleanup_failed_remote_create(name)
+            finally:
+                try:
+                    if prepared_volume_directories is not None and volume_client is not None:
+                        await _run_volume_io(
+                            (params.user_id,),
+                            rollback_volume_directories,
+                            volume_client,
+                            prepared_volume_directories,
+                        )
+                finally:
+                    get_git_session_store().discard_session(service_id)
+            raise
+        except Exception as exc:
+            try:
+                await _cleanup_failed_remote_create(name)
+            finally:
+                try:
+                    await _run_volume_io(
+                        (params.user_id,),
+                        rollback_volume_directories,
+                        volume_client,
+                        prepared_volume_directories,
+                    )
+                finally:
+                    get_git_session_store().discard_session(service_id)
+            if _is_image_not_found_error(exc):
+                if params.image is None:
+                    raise DefaultImageNotConfiguredError(
+                        "默认镜像不存在，请联系管理员解决"
+                    ) from exc
+                raise InvalidArgumentError(
+                    "镜像不存在，请检查镜像字段或者默认镜像设置后再创建云端沙箱"
+                ) from exc
+            _raise_backend_service_error("创建容器", exc)
+
+        container_id = created.container_id
+        try:
+            get_git_session_store().bind_container_id(service_id, container_id)
+        except Exception as exc:
+            await _cleanup_created_container(
+                container_id,
+                service_id,
+                prepared_volume_directories,
+                volume_client,
+            )
+            raise ExternalDependencyError("绑定 Git 初始化会话失败") from exc
+
+        created_at = _now_iso()
+        row = ContainerRow(
+            container_id=container_id,
+            service_id=service_id,
+            user_id=params.user_id,
+            container_type=container_type,
+            gitee_url=gitee_url,
+            gitee_user=gitee_user,
+            gitee_repository=gitee_repository,
+            image=image,
+            created_at=created_at,
+            expiration_hours=expiration_hours,
+            renew_count=0,
+            authorize_general_account=params.authorize_general_account is True,
+            auto_test_id=params.auto_test_id,
+            source_business_id=params.source_business_id,
+            task_type=params.task_type,
+        )
+        setattr(row, "gitee_branch", params.gitee_branch)
+        try:
+            await _commit_new_container(row, quota_reservation)
+        except asyncio.CancelledError:
+            try:
+                await _cleanup_created_container(
+                    container_id,
+                    service_id,
+                    prepared_volume_directories,
+                    volume_client,
+                )
+            finally:
+                await _remove_failed_create_record(container_id, quota_reservation)
+            raise
+        except Exception as exc:
+            logger.exception("容器已创建但保存数据库记录失败: %s", container_id)
+            try:
+                await _cleanup_created_container(
+                    container_id,
+                    service_id,
+                    prepared_volume_directories,
+                    volume_client,
+                )
+            finally:
+                await _remove_failed_create_record(container_id, quota_reservation)
+            raise ExternalDependencyError("保存云端沙箱记录失败") from exc
+        return container_id, created_at
+
+
 async def _cleanup_failed_remote_create(container_name: str) -> None:
     """回收创建请求失败后可能已存在的远端容器。"""
     try:
@@ -1491,7 +1713,9 @@ async def _check_creation_limits(
     gitee_user: str,
     gitee_repository: str,
     container_type: ContainerType,
-) -> None:
+    *,
+    reserve: bool = False,
+) -> Optional[_CreationQuotaReservation]:
     """创建限制（v4 §11.2）：白名单跳过；模式限制 + 全局数量限制。
 
     计数口径：`running`/`pending` 计入、`stopped`/`business_deleted` 不计；
@@ -1503,27 +1727,118 @@ async def _check_creation_limits(
     """
     from application.whitelist import is_whitelisted
 
-    if await is_whitelisted(user_id):
+    async with _creation_reservation_lock:
+        for reservation_id, entry in tuple(_creation_reservations.items()):
+            if entry.pending_container_id is not None:
+                # An earlier insert had an ambiguous commit result. Its writer has
+                # exited; a fresh read determines whether DB state owns the count.
+                await repo.get(entry.pending_container_id)
+                _creation_reservations.pop(reservation_id, None)
+
+        if await is_whitelisted(user_id):
+            return None
+
+        mode = settings.container_create_limit_mode
+        if mode == "user":
+            if await repo.count_active(user_id=user_id, container_type=container_type.value) >= 1:
+                raise LimitReachedError("当前不允许同一用户创建多个同类型云端沙箱")
+        elif mode == "repository":
+            if await repo.count_active(
+                user_id=user_id,
+                gitee_repository=gitee_repository,
+                gitee_user=gitee_user,
+                container_type=container_type.value,
+            ) >= 1:
+                raise LimitReachedError("当前不允许同一用户为单个仓库创建多个同类型云端沙箱")
+        else:
+            raise BusinessConflictError(f"不支持的创建限制模式: {mode}")
+
+        limit = await _cfg_count_limit()
+        reserved = len(_creation_reservations)
+        if 0 < limit <= await repo.count_active_quota_containers() + reserved:
+            raise LimitReachedError("可用云端沙箱数量已达到上限")
+
+        if not reserve:
+            return None
+        reservation_id = uuid.uuid4().hex
+        _creation_reservations[reservation_id] = _CreationReservationEntry(user_id)
+        return _CreationQuotaReservation(reservation_id)
+
+
+@asynccontextmanager
+async def _creation_admission(
+    user_id: str,
+    gitee_user: str,
+    gitee_repository: str,
+    container_type: ContainerType,
+) -> AsyncIterator[_CreationQuotaReservation]:
+    """Serialize a user's create, then claim capacity and quota atomically."""
+    async with _user_creation_locks.hold(user_id):
+        async with _backend_creation_capacity:
+            reservation = _CreationQuotaReservation(None)
+            try:
+                async with session_scope() as session:
+                    candidate = await _check_creation_limits(
+                        ContainerRepository(session),
+                        user_id,
+                        gitee_user,
+                        gitee_repository,
+                        container_type,
+                        reserve=True,
+                    )
+                    if candidate is not None:
+                        reservation = candidate
+                yield reservation
+            finally:
+                await _await_shielded_cleanup(reservation.release())
+
+
+@asynccontextmanager
+async def _backend_creation_admission(
+    user_id: str,
+    *,
+    already_admitted: bool = False,
+) -> AsyncIterator[None]:
+    """Serialize actual backend creation for a user and acquire shared capacity."""
+    if already_admitted:
+        yield
         return
+    async with _user_creation_locks.hold(user_id):
+        async with _backend_creation_capacity:
+            yield
 
-    mode = settings.container_create_limit_mode
-    if mode == "user":
-        if await repo.count_active(user_id=user_id, container_type=container_type.value) >= 1:
-            raise LimitReachedError("当前不允许同一用户创建多个同类型云端沙箱")
-    elif mode == "repository":
-        if await repo.count_active(
-            user_id=user_id,
-            gitee_repository=gitee_repository,
-            gitee_user=gitee_user,
-            container_type=container_type.value,
-        ) >= 1:
-            raise LimitReachedError("当前不允许同一用户为单个仓库创建多个同类型云端沙箱")
-    else:
-        raise BusinessConflictError(f"不支持的创建限制模式: {mode}")
 
-    limit = await _cfg_count_limit()
-    if 0 < limit <= await repo.count_active_quota_containers():
-        raise LimitReachedError("可用云端沙箱数量已达到上限")
+async def _commit_new_container(
+    row: ContainerRow,
+    reservation: _CreationQuotaReservation,
+) -> None:
+    """Persist a new record and atomically hand its reservation to DB counting."""
+    async with _creation_reservation_lock:
+        try:
+            async with session_scope() as session:
+                ContainerRepository(session).add(row)
+        except BaseException:
+            reservation.mark_uncertain_locked(row.container_id)
+            raise
+        reservation.handoff_locked()
+
+
+async def _remove_failed_create_record(
+    container_id: str,
+    reservation: _CreationQuotaReservation,
+) -> None:
+    """Remove an ambiguous insert or leave it for the next quota reconciliation."""
+    # noinspection broad-exception
+    try:
+        async with session_scope() as session:
+            await ContainerRepository(session).delete(container_id)
+        async with session_scope() as session:
+            exists = await ContainerRepository(session).exists(container_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("创建失败后核实数据库记录失败: %s", container_id)
+        return
+    if not exists:
+        await reservation.resolve_uncertain()
 
 
 # ---------------------------------------------------------------------------
@@ -2065,11 +2380,22 @@ async def _rebuild_backend(
     *,
     restore_data: Optional[tuple[str, int]] = None,
     replacement: Optional[_ContainerReplacementPlan] = None,
+    _creation_admitted: bool = False,
 ) -> str:
     """Create a backend for an existing service without cloning or reinitializing Git."""
     if restore_data is not None and replacement is not None:
         raise ValueError("Restore 与 Replace 不能共用后端重建")
-    async with _create_lock:
+    async with session_scope() as session:
+        initial = await ContainerRepository(session).get_by_service_id(service_id)
+    if initial is None:
+        raise ContainerNotFoundError("云端沙箱不存在")
+    async with (
+        _backend_creation_admission(
+            initial.user_id,
+            already_admitted=_creation_admitted,
+        ),
+        _create_orphan_gate.creation(),
+    ):
         async with session_scope() as session:
             row = await _require_service_record(
                 ContainerRepository(session),
@@ -2128,6 +2454,9 @@ async def _rebuild_backend(
         client = get_opensandbox_client()
         try:
             created = await client.create(service_image, **create_kwargs)
+        except asyncio.CancelledError:
+            await _cleanup_failed_remote_create(name)
+            raise
         except Exception as exc:  # noqa: BLE001
             await _cleanup_failed_remote_create(name)
             _raise_backend_service_error("重建容器", exc)
@@ -2162,23 +2491,51 @@ async def _rebuild_backend(
                     ),
                 ):
                     raise ContainerNotFoundError("云端沙箱记录已变化，无法更新后端 ID")
-        except Exception as exc:  # noqa: BLE001
-            if session_rebound:
+        except BaseException as exc:
+            try:
+                async with session_scope() as session:
+                    current = await ContainerRepository(session).get_by_service_id(service_id)
+                committed = current is not None and current.container_id == new_container_id
+            except Exception:  # noqa: BLE001
+                committed = False
+                logger.exception("重建取消/失败后无法核实后端 ID: %s", service_id)
+
+            if not committed:
+                if session_rebound:
+                    try:
+                        store.replace_container_id(
+                            service_id,
+                            new_container_id,
+                            previous_container_id,
+                        )
+                    except Exception:
+                        logger.exception("重建失败后恢复 Git 会话绑定失败: %s", service_id)
+                try:
+                    await client.delete(new_container_id)
+                except Exception:  # noqa: BLE001
+                    logger.exception("重建失败后清理新后端容器失败: %s", new_container_id)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                if isinstance(exc, (ContainerNotFoundError, BusinessConflictError)):
+                    raise
+                _raise_backend_service_error("重建容器", cast(Exception, exc))
+
+            if replacement is None and not session_rebound:
                 try:
                     store.replace_container_id(
                         service_id,
-                        new_container_id,
                         previous_container_id,
+                        new_container_id,
                     )
                 except Exception:
-                    logger.exception("重建失败后恢复 Git 会话绑定失败: %s", service_id)
-            try:
-                await client.delete(new_container_id)
-            except Exception:  # noqa: BLE001
-                logger.exception("重建失败后清理新后端容器失败: %s", new_container_id)
-            if isinstance(exc, (ContainerNotFoundError, BusinessConflictError)):
+                    logger.exception("确认重建提交后更新 Git 会话绑定失败: %s", service_id)
+            if isinstance(exc, asyncio.CancelledError):
+                if restore_data is not None:
+                    store.resume_suspended_session(service_id)
+                from scheduler.lifecycle import discard_container_status
+
+                discard_container_status(previous_container_id)
                 raise
-            _raise_backend_service_error("重建容器", exc)
 
         from scheduler.lifecycle import discard_container_status
 
@@ -2367,7 +2724,7 @@ async def list_user_container_files(user_id: str) -> list[UserContainerFilesView
 
 async def list_orphan_container_ids() -> list[str]:
     """查询带本服务来源标记、但数据库中没有记录的远端容器。"""
-    async with _create_lock:
+    async with _create_orphan_gate.orphan_operation():
         return await _list_orphan_container_ids_locked()
 
 
@@ -2381,9 +2738,8 @@ async def delete_orphan_containers(container_ids: list[str]) -> None:
     not_orphan_ids: list[str] = []
     failed_ids: list[str] = []
 
-    # 将重新比对和删除放在同一创建锁中，避免新建容器在快照之后尚未
-    # 落库时被误判为孤儿。
-    async with _create_lock:
+    # 排空创建登记并阻止新登记，在独占区内重新比对、删除，避免误删瞬时资源。
+    async with _create_orphan_gate.orphan_operation():
         orphan_ids = set(await _list_orphan_container_ids_locked())
         client = get_opensandbox_client()
         for container_id in requested_ids:
@@ -2454,7 +2810,7 @@ async def delete_sandboxes_by_pod_names(pod_names: list[str]) -> None:
             # An in-flight create holds this lock until its DB row is committed or
             # its remote resource is rolled back. Never classify that resource as
             # an orphan from a transient DB gap.
-            async with _create_lock:
+            async with _create_orphan_gate.orphan_operation():
                 async with session_scope() as session:
                     current = await ContainerRepository(session).get(container_id)
                 if current is None:
@@ -2472,6 +2828,7 @@ async def delete_sandboxes_by_pod_names(pod_names: list[str]) -> None:
                             exc,
                         )
                     continue
+                await _ensure_container_owner_allowed_if_present(container_id)
                 service_id = current.service_id
 
         async with lifecycle_guard(service_id):
@@ -2754,7 +3111,7 @@ def _normalise_orphan_container_ids(container_ids: list[str]) -> list[str]:
 
 
 async def _list_orphan_container_ids_locked() -> list[str]:
-    """在 `_create_lock` 内查询并返回孤儿 ID。"""
+    """在孤儿独占区查询并返回孤儿 ID。"""
     try:
         remote_ids = await get_opensandbox_client().list_container_ids(
             metadata=_instance_source_metadata()
