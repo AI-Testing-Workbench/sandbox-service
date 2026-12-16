@@ -29,7 +29,7 @@ FILEBROWSER_MOUNT_PATHS: dict[str, MountResourceType] = {
     "/root/.git-helper": "directory",
     "/root/.local": "directory",
     # 虚拟环境
-    # "/opt/venv": "directory",
+    "/opt/venv": "directory",
     # 定时任务
     "/run/tscode-schedule": "directory",
     "/etc/cron.d": "directory",
