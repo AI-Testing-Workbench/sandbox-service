@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import time
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
@@ -37,6 +38,12 @@ from application.blacklist import ensure_user_not_blacklisted
 from application import image as image_service
 from application.container_source import resolve_container_source
 from application.git_api import report_git_status
+from application.runtime_cache import (
+    ENDPOINT_TTL_SECONDS,
+    STATUS_TTL_SECONDS,
+    CachedRuntimeStatus,
+    runtime_cache,
+)
 from application.volume_copy import (
     copy_service_volumes_best_effort,
     restore_volume_directories_best_effort,
@@ -89,6 +96,7 @@ from infra.opensandbox.types import (
     SandboxEndpoint,
     SandboxMetrics,
     SandboxRuntimeSnapshot,
+    SandboxStatus,
     SandboxVolume,
 )
 from infra.filebrowser import (
@@ -445,6 +453,8 @@ async def fetch_runtime_snapshot(
     container_type_value: str,
     *,
     include_metrics: bool = False,
+    include_endpoints: bool = True,
+    status_override: Optional[SandboxStatus] = None,
 ) -> SandboxRuntimeSnapshot:
     """通过单次适配器快照获取状态及运行时字段。"""
     client = get_opensandbox_client()
@@ -452,10 +462,12 @@ async def fetch_runtime_snapshot(
         supports_chrome_vnc = ContainerType(container_type_value).supports_chrome_vnc
     except ValueError:
         supports_chrome_vnc = False
-    endpoint_ports = [Constants.CONTAINER_SSH_PORT.value]
-    if supports_chrome_vnc:
+    endpoint_ports = [Constants.CONTAINER_SSH_PORT.value] if include_endpoints else []
+    if supports_chrome_vnc and include_endpoints:
         endpoint_ports.append(NOVNC_PORT)
-    running_only_endpoint_ports = [Constants.CONTAINER_TSCODE_API_PORT.value]
+    running_only_endpoint_ports = (
+        [Constants.CONTAINER_TSCODE_API_PORT.value] if include_endpoints else []
+    )
 
     get_snapshot = getattr(client, "get_runtime_snapshot", None)
     if callable(get_snapshot):
@@ -468,9 +480,11 @@ async def fetch_runtime_snapshot(
             tuple(endpoint_ports),
             tuple(running_only_endpoint_ports),
             include_metrics=include_metrics,
+            include_endpoints=include_endpoints,
+            status_override=status_override,
         )
 
-    status = await client.get_status(container_id)
+    status = status_override or await client.get_status(container_id)
     endpoints: dict[int, SandboxEndpoint] = {}
     endpoint_errors: dict[int, Exception] = {}
     ports = list(endpoint_ports)
@@ -513,6 +527,67 @@ async def fetch_runtime_snapshot(
         endpoints=endpoints,
         endpoint_errors=endpoint_errors,
         metrics=metrics if isinstance(metrics, SandboxMetrics) else None,
+    )
+
+
+async def list_runtime_statuses() -> tuple[dict[str, SandboxStatus], float]:
+    """Share a short-lived, instance-filtered status list between API and Scheduler."""
+    scope = str(settings.deployment_env)
+    cached = runtime_cache.get_status_list(scope)
+    if cached is not None:
+        return cached
+    if runtime_cache.retry_after("", "status-list") > 0:
+        raise ExternalDependencyError("运行状态暂不可用，请稍后重试")
+
+    generation = runtime_cache.status_list_generation()
+
+    async def fetch() -> tuple[dict[str, SandboxStatus], float]:
+        if runtime_cache.retry_after("", "status-list") > 0:
+            raise ExternalDependencyError("运行状态暂不可用，请稍后重试")
+        try:
+            statuses = await get_opensandbox_client().list_container_statuses(
+                metadata=_instance_source_metadata(),
+                semaphore=runtime_cache.status_refresh_semaphore(),
+            )
+        except Exception:
+            runtime_cache.record_failure("", "status-list")
+            raise
+        sampled_at = time.monotonic()
+        runtime_cache.record_success("", "status-list")
+        runtime_cache.store_status_list(scope, statuses, generation)
+        return statuses, sampled_at
+
+    return await runtime_cache.run_singleflight(
+        (scope, "", "status-list", generation),
+        fetch,
+    )
+
+
+async def fetch_coalesced_runtime_snapshot(
+    service_id: str,
+    container_id: str,
+    container_type_value: str,
+    *,
+    status_override: SandboxStatus,
+    include_endpoints: bool,
+    expected_version: int,
+) -> SandboxRuntimeSnapshot:
+    """Share endpoint refreshes for the same active service backend."""
+    if not include_endpoints:
+        return SandboxRuntimeSnapshot(status=status_override)
+
+    async def fetch() -> SandboxRuntimeSnapshot:
+        async with runtime_cache.status_refresh_semaphore():
+            return await fetch_runtime_snapshot(
+                container_id,
+                container_type_value,
+                include_endpoints=True,
+                status_override=status_override,
+            )
+
+    return await runtime_cache.run_singleflight(
+        (service_id, container_id, "endpoint", expected_version),
+        fetch,
     )
 
 
@@ -1569,6 +1644,7 @@ async def _create_and_register_container(
             finally:
                 await _remove_failed_create_record(container_id, quota_reservation)
             raise ExternalDependencyError("保存云端沙箱记录失败") from exc
+        runtime_cache.discard(container_id)
         return container_id, created_at
 
 
@@ -1857,72 +1933,96 @@ async def get_status(
     return await _get_status_for_row(row)
 
 
-async def _raise_missing_backend(
-    row: ContainerRow,
-    exc: Exception,
-) -> ContainerStatusView:
-    await mark_missing_container_business_deleted(row.container_id)
-    current = await _get_service_record_snapshot(row.service_id)
-    if current is not None and current.stop_at is not None:
-        return _stopped_status_view(current)
-    raise ContainerNotFoundError("云端沙箱后端不存在") from exc
-
-
 async def _get_status_for_row(row: ContainerRow) -> ContainerStatusView:
-    """Fetch runtime fields together; metrics come only from the scheduler cache."""
-    container_id = row.container_id
+    """Read the shared runtime snapshot and refresh cold/stale data once."""
     if row.stop_at is not None:
         return _stopped_status_view(row)
-    try:
-        snapshot = await fetch_runtime_snapshot(container_id, row.container_type)
-    except SandboxNotFoundError as exc:
-        return await _raise_missing_backend(row, exc)
-    except Exception as exc:
-        _raise_backend_service_error("获取容器状态", exc)
+    cached = runtime_cache.get_runtime(row.container_id)
+    if cached is not None and cached.backend_state_available:
+        now = time.monotonic()
+        status_stale = (
+            cached.status_sampled_at is None
+            or now - cached.status_sampled_at >= STATUS_TTL_SECONDS
+        )
+        endpoint_stale = (
+            cached.endpoint_sampled_at is None
+            or now - cached.endpoint_sampled_at >= ENDPOINT_TTL_SECONDS
+        )
+        should_refresh = (
+            status_stale
+            and runtime_cache.retry_after(row.container_id, "status") == 0
+        ) or (
+            endpoint_stale
+            and runtime_cache.retry_after(row.container_id, "endpoint") == 0
+        )
+        if should_refresh:
+            refresh_version = runtime_cache.version(row.container_id)
+            runtime_cache.schedule_singleflight(
+                (
+                    row.service_id,
+                    row.container_id,
+                    "runtime",
+                    refresh_version,
+                ),
+                lambda: _refresh_runtime_entry(
+                    row,
+                    expected_version=refresh_version,
+                ),
+                on_error=lambda exc: _log_background_runtime_error(row, exc),
+            )
+        return _status_view_from_runtime(row, cached)
 
-    status = snapshot.status
-    business = resolve_container_status(row.git_fin_status, status.state)
-    ssh_port = Constants.CONTAINER_SSH_PORT.value
-    endpoint_error = snapshot.endpoint_errors.get(ssh_port)
-    if isinstance(endpoint_error, SandboxNotFoundError):
-        return await _raise_missing_backend(row, endpoint_error)
-    if endpoint_error is not None:
-        _raise_backend_service_error("获取容器端点", endpoint_error)
-    ssh_endpoint = snapshot.endpoints.get(ssh_port)
-    endpoint = ssh_endpoint.endpoint if ssh_endpoint is not None else None
+    if runtime_cache.retry_after(row.container_id, "status") > 0:
+        raise ExternalDependencyError("运行状态暂不可用，请稍后重试")
 
-    api_url: Optional[str] = None
-    if map_runtime_state(status.state) is ContainerStatus.RUNNING:
-        api_port = Constants.CONTAINER_TSCODE_API_PORT.value
-        api_error = snapshot.endpoint_errors.get(api_port)
-        if isinstance(api_error, SandboxNotFoundError):
-            return await _raise_missing_backend(row, api_error)
-        api_endpoint = snapshot.endpoints.get(api_port)
-        if api_error is None and api_endpoint is not None:
-            api_url = api_endpoint.endpoint or None
-
-    novnc_endpoint = snapshot.endpoints.get(NOVNC_PORT)
-    cached_metrics = (
-        _cached_metrics(container_id)
-        if business is ContainerStatus.RUNNING
-        else (None, None)
+    refresh_version = runtime_cache.version(row.container_id)
+    runtime = await runtime_cache.run_singleflight(
+        (
+            row.service_id,
+            row.container_id,
+            "runtime",
+            refresh_version,
+        ),
+        lambda: _refresh_runtime_entry(
+            row,
+            expected_version=refresh_version,
+        ),
     )
+    return _status_view_from_runtime(row, runtime)
+
+
+def _status_view_from_runtime(
+    row: ContainerRow,
+    runtime: CachedRuntimeStatus,
+) -> ContainerStatusView:
+    runtime_status = runtime.runtime_status or runtime.status
+    business_status = resolve_container_status(row.git_fin_status, runtime_status)
     return ContainerStatusView(
-        container_id=container_id,
+        container_id=row.container_id,
         service_id=row.service_id,
-        status=business,
+        status=business_status,
         git_fin_status=get_public_git_fin_status(row.git_fin_status),
         container_type=row.container_type,
-        endpoint=endpoint,
-        api_url=api_url,
-        novnc_url=build_novnc_url(
-            novnc_endpoint.endpoint if novnc_endpoint is not None else None
+        endpoint=runtime.endpoint,
+        api_url=(
+            runtime.api_url
+            if business_status is ContainerStatus.RUNNING
+            else None
         ),
-        started_at=status.transitioned_at,
+        novnc_url=runtime.novnc_url,
+        started_at=runtime.started_at,
         expires_at=add_hours_to_iso(row.created_at, row.expiration_hours),
         renew_count=row.renew_count,
-        cpu_usage=cached_metrics[0],
-        memory_usage=cached_metrics[1],
+        cpu_usage=(
+            runtime.cpu_usage
+            if business_status is ContainerStatus.RUNNING
+            else None
+        ),
+        memory_usage=(
+            runtime.memory_usage
+            if business_status is ContainerStatus.RUNNING
+            else None
+        ),
         gitee_url=row.gitee_url,
         gitee_branch=row.gitee_branch,
         api_token=row.api_token,
@@ -1933,6 +2033,208 @@ async def _get_status_for_row(row: ContainerRow) -> ContainerStatusView:
         task_type=row.task_type,
         file_share_url=_build_file_share_url(row.file_share_key),
     )
+
+
+def _log_background_runtime_error(row: ContainerRow, exc: BaseException) -> None:
+    if isinstance(exc, ContainerNotFoundError):
+        return
+    logger.warning(
+        "后台运行状态刷新失败: %s: %s: %s",
+        row.container_id,
+        type(exc).__name__,
+        exc,
+    )
+
+
+async def _refresh_runtime_entry(
+    row: ContainerRow,
+    *,
+    expected_version: Optional[int] = None,
+) -> CachedRuntimeStatus:
+    container_id = row.container_id
+    expected_version = (
+        runtime_cache.version(container_id)
+        if expected_version is None
+        else expected_version
+    )
+    previous = runtime_cache.get_runtime(container_id)
+    now = time.monotonic()
+    status_due = (
+        previous is None
+        or not previous.backend_state_available
+        or previous.status_sampled_at is None
+        or now - previous.status_sampled_at >= STATUS_TTL_SECONDS
+    ) and (
+        previous is None or runtime_cache.retry_after(container_id, "status") == 0
+    )
+    endpoints_due = (
+        previous is None
+        or previous.endpoint_sampled_at is None
+        or now - previous.endpoint_sampled_at >= ENDPOINT_TTL_SECONDS
+    ) and (
+        previous is None or runtime_cache.retry_after(container_id, "endpoint") == 0
+    )
+    if previous is not None and not status_due and not endpoints_due:
+        return previous
+
+    status_override = None
+    status_sampled_at = previous.status_sampled_at if previous is not None else None
+    if status_due:
+        try:
+            statuses, status_sampled_at = await list_runtime_statuses()
+        except Exception as exc:  # noqa: BLE001
+            delay = runtime_cache.record_failure(container_id, "status")
+            logger.warning(
+                "运行状态列表刷新失败，将在 %.0f 秒后重试: %s",
+                delay,
+                container_id,
+            )
+            _raise_backend_service_error("获取容器状态", exc)
+        status_override = statuses.get(container_id)
+        if status_override is None and previous is not None:
+            # A paginated list omission is not an item-level NotFound signal.
+            status_due = False
+            status_sampled_at = previous.status_sampled_at
+        elif status_override is None:
+            raise ExternalDependencyError(
+                "当前后端未出现在批量状态列表中，请稍后重试"
+            )
+    if status_override is None and previous is not None:
+        cached_status = previous.runtime_status or previous.status
+        status_override = SandboxStatus(
+            state=cached_status.value,
+            transitioned_at=previous.started_at,
+        )
+    if status_override is None:
+        raise ExternalDependencyError("当前后端没有可用的批量运行状态")
+
+    try:
+        snapshot = await fetch_coalesced_runtime_snapshot(
+            row.service_id,
+            container_id,
+            row.container_type,
+            include_endpoints=endpoints_due,
+            status_override=status_override,
+            expected_version=expected_version,
+        )
+    except SandboxNotFoundError as exc:
+        await mark_missing_container_business_deleted(container_id)
+        current_record = await _get_service_record_snapshot(row.service_id)
+        if current_record is not None and current_record.stop_at is not None:
+            return runtime_cache.get_runtime(container_id) or CachedRuntimeStatus(
+                status=ContainerStatus.STOPPED,
+                runtime_status=ContainerStatus.STOPPED,
+                status_sampled_at=time.monotonic(),
+            )
+        raise ContainerNotFoundError("云端沙箱后端不存在") from exc
+    except Exception as exc:  # noqa: BLE001
+        category = "status" if status_due else "endpoint"
+        delay = runtime_cache.record_failure(container_id, category)
+        logger.warning(
+            "运行时缓存刷新失败，将在 %.0f 秒后重试: %s (%s)",
+            delay,
+            container_id,
+            category,
+        )
+        _raise_backend_service_error("获取容器状态", exc)
+
+    status = snapshot.status
+    runtime_status = map_runtime_state(status.state)
+    ssh_port = Constants.CONTAINER_SSH_PORT.value
+    endpoint_error = snapshot.endpoint_errors.get(ssh_port)
+    if isinstance(endpoint_error, SandboxNotFoundError):
+        await mark_missing_container_business_deleted(container_id)
+        raise ContainerNotFoundError("云端沙箱后端不存在") from endpoint_error
+    if endpoint_error is not None:
+        delay = runtime_cache.record_failure(container_id, "endpoint")
+        logger.warning(
+            "SSH 端点刷新失败，将在 %.0f 秒后重试: %s",
+            delay,
+            container_id,
+        )
+        _raise_backend_service_error("获取容器端点", endpoint_error)
+
+    ssh_endpoint = snapshot.endpoints.get(ssh_port) if endpoints_due else None
+    endpoint = (
+        ssh_endpoint.endpoint
+        if ssh_endpoint is not None
+        else (previous.endpoint if previous is not None else None)
+    )
+    api_url = previous.api_url if previous is not None else None
+    endpoint_refresh_failed = False
+    if runtime_status is not ContainerStatus.RUNNING:
+        api_url = None
+    elif endpoints_due:
+        api_port = Constants.CONTAINER_TSCODE_API_PORT.value
+        api_error = snapshot.endpoint_errors.get(api_port)
+        if isinstance(api_error, SandboxNotFoundError):
+            await mark_missing_container_business_deleted(container_id)
+            raise ContainerNotFoundError("云端沙箱后端不存在") from api_error
+        api_endpoint = snapshot.endpoints.get(api_port)
+        if api_error is None:
+            api_url = (
+                api_endpoint.endpoint or None
+                if api_endpoint is not None
+                else None
+            )
+        else:
+            runtime_cache.record_failure(container_id, "endpoint")
+            endpoint_refresh_failed = True
+
+    novnc_url = previous.novnc_url if previous is not None else None
+    if endpoints_due:
+        novnc_endpoint = snapshot.endpoints.get(NOVNC_PORT)
+        novnc_url = build_novnc_url(
+            novnc_endpoint.endpoint if novnc_endpoint is not None else None
+        )
+    cpu_usage, memory_usage = (
+        (previous.cpu_usage, previous.memory_usage)
+        if previous is not None and runtime_status is ContainerStatus.RUNNING
+        else (None, None)
+    )
+    updated = CachedRuntimeStatus(
+        status=resolve_container_status(row.git_fin_status, runtime_status),
+        endpoint=endpoint,
+        api_url=api_url,
+        started_at=(
+            status.transitioned_at
+            if status_due
+            else (previous.started_at if previous is not None else None)
+        ),
+        cpu_usage=cpu_usage,
+        memory_usage=memory_usage,
+        git_fin_status=get_public_git_fin_status(row.git_fin_status),
+        runtime_status=runtime_status,
+        metrics_sampled_at=(
+            previous.metrics_sampled_at if previous is not None else None
+        ),
+        novnc_url=novnc_url,
+        status_sampled_at=(
+            status_sampled_at
+        ),
+        endpoint_sampled_at=(
+            now
+            if endpoints_due and not endpoint_refresh_failed
+            else (previous.endpoint_sampled_at if previous else None)
+        ),
+    )
+    if status_due:
+        runtime_cache.record_success(container_id, "status")
+    if endpoints_due and not endpoint_refresh_failed:
+        runtime_cache.record_success(container_id, "endpoint")
+    if not runtime_cache.publish_runtime(container_id, updated, expected_version):
+        latest = await _get_service_record_snapshot(row.service_id)
+        if (
+            latest is not None
+            and latest.deleted_at is None
+            and latest.container_id != container_id
+        ):
+            return await _refresh_runtime_entry(latest)
+        cached_runtime = runtime_cache.get_runtime(container_id)
+        if cached_runtime is not None:
+            return cached_runtime
+        raise ContainerNotFoundError("云端沙箱后端已变更")
+    return updated
 
 
 def _stopped_status_view(row: ContainerRow) -> ContainerStatusView:
@@ -2346,16 +2648,6 @@ async def restore(service_id: str, expiration_hours: int) -> ContainerStatusView
     return await get_status(service_id)
 
 
-def _cached_metrics(container_id: str) -> tuple[Optional[float], Optional[float]]:
-    """读取调度器最近的指标样本；状态 API 不直接请求 execd。"""
-    from scheduler.lifecycle import get_cached_runtime
-
-    cached = get_cached_runtime(container_id)
-    if cached is None or cached.runtime_status is not ContainerStatus.RUNNING:
-        return None, None
-    return cached.cpu_usage, cached.memory_usage
-
-
 async def _persist_stop_intent(service_id: str, container_id: str) -> None:
     """Commit the intent before an expected backend deletion or reconstruction."""
     async with session_scope() as session:
@@ -2669,8 +2961,7 @@ async def query_container_statuses(
             gitee_branch=gitee_branch,
             container_type=container_type.value if container_type is not None else None,
         )
-        service_ids = [row.service_id for row in rows]
-    return [await get_status(service_id) for service_id in service_ids]
+    return list(await asyncio.gather(*(_get_status_for_row(row) for row in rows)))
 
 
 async def list_user_container_files(user_id: str) -> list[UserContainerFilesView]:
@@ -2681,6 +2972,21 @@ async def list_user_container_files(user_id: str) -> list[UserContainerFilesView
 
     async with session_scope() as session:
         rows = await ContainerRepository(session).list_for_user(user_id)
+
+    active_rows = [row for row in rows if row.deleted_at is None]
+
+    async def read_runtime(row: ContainerRow) -> Optional[ContainerStatusView]:
+        try:
+            return await _get_status_for_row(row)
+        except ContainerNotFoundError:
+            return None
+
+    runtime_views = await asyncio.gather(*(read_runtime(row) for row in active_rows))
+    runtime_by_service = {
+        row.service_id: runtime
+        for row, runtime in zip(active_rows, runtime_views)
+        if runtime is not None
+    }
 
     views: list[UserContainerFilesView] = []
     for row in rows:
@@ -2700,11 +3006,10 @@ async def list_user_container_files(user_id: str) -> list[UserContainerFilesView
                 )
             )
             continue
-        try:
-            admin_view = await _to_admin_view(row)
-        except ContainerNotFoundError:
-            # Match the admin batch endpoint: skip an active row whose backend vanished.
+        runtime = runtime_by_service.get(row.service_id)
+        if runtime is None:
             continue
+        admin_view = await _to_admin_view(row, runtime_view=runtime)
         views.append(
             UserContainerFilesView(
                 service_id=admin_view.service_id,
@@ -2805,8 +3110,7 @@ async def delete_sandboxes_by_pod_names(pod_names: list[str]) -> None:
     for pod_name, container_id in resolved_ids:
         async with session_scope() as session:
             initial = await ContainerRepository(session).get(container_id)
-        service_id = initial.service_id if initial is not None else None
-        if service_id is None:
+        if initial is None:
             # An in-flight create holds this lock until its DB row is committed or
             # its remote resource is rolled back. Never classify that resource as
             # an orphan from a transient DB gap.
@@ -2830,6 +3134,8 @@ async def delete_sandboxes_by_pod_names(pod_names: list[str]) -> None:
                     continue
                 await _ensure_container_owner_allowed_if_present(container_id)
                 service_id = current.service_id
+        else:
+            service_id = initial.service_id
 
         async with lifecycle_guard(service_id):
             async with session_scope() as session:
@@ -2873,13 +3179,27 @@ async def list_admin_containers() -> list[AdminContainerView]:
     """列出全部容器，包括业务已删除记录。"""
     async with session_scope() as session:
         rows = await ContainerRepository(session).list_all()
+
+    active_rows = [row for row in rows if row.deleted_at is None]
+
+    async def read_runtime(row: ContainerRow) -> Optional[ContainerStatusView]:
+        try:
+            return await _get_status_for_row(row)
+        except ContainerNotFoundError:
+            return None
+
+    runtime_views = await asyncio.gather(*(read_runtime(row) for row in active_rows))
+    runtime_by_service = {
+        row.service_id: runtime
+        for row, runtime in zip(active_rows, runtime_views)
+        if runtime is not None
+    }
     views: list[AdminContainerView] = []
     for row in rows:
-        try:
-            views.append(await _to_admin_view(row))
-        except ContainerNotFoundError:
-            # 状态查询已同步清理远端缺失的本地活跃记录，不再返回该条目。
+        runtime = runtime_by_service.get(row.service_id)
+        if row.deleted_at is None and runtime is None:
             continue
+        views.append(await _to_admin_view(row, runtime_view=runtime))
     return views
 
 
@@ -3206,7 +3526,11 @@ def _is_image_not_found_error(exc: Exception) -> bool:
     return False
 
 
-async def _to_admin_view(row: ContainerRow) -> AdminContainerView:
+async def _to_admin_view(
+    row: ContainerRow,
+    *,
+    runtime_view: Optional[ContainerStatusView] = None,
+) -> AdminContainerView:
     cpu_usage: Optional[float] = None
     memory_usage: Optional[float] = None
     api_url: Optional[str] = None
@@ -3218,8 +3542,8 @@ async def _to_admin_view(row: ContainerRow) -> AdminContainerView:
         endpoint: Optional[str] = None
         started_at: Optional[str] = None
     else:
-        runtime = await _get_admin_runtime(row)
-        status = resolve_container_status(row.git_fin_status, runtime.status)
+        runtime = runtime_view or await _get_admin_runtime(row)
+        status = runtime.status
         endpoint = runtime.endpoint
         api_url = runtime.api_url
         novnc_url = runtime.novnc_url
@@ -3261,49 +3585,5 @@ async def _to_admin_view(row: ContainerRow) -> AdminContainerView:
 
 
 async def _get_admin_runtime(row: ContainerRow) -> ContainerStatusView:
-    """优先使用 Scheduler 快照，首次刷新前才回退到实时查询。"""
-    # 局部导入避免 application.container 与 scheduler.lifecycle 的模块循环依赖。
-    from scheduler.lifecycle import get_cached_runtime, get_cached_status
-
-    container_id = row.container_id
-    cached = get_cached_runtime(container_id)
-    if cached is not None:
-        return ContainerStatusView(
-            container_id=container_id,
-            service_id=row.service_id,
-            status=cached.status,
-            git_fin_status=cached.git_fin_status,
-            endpoint=cached.endpoint,
-            api_url=cached.api_url,
-            novnc_url=cached.novnc_url,
-            started_at=cached.started_at,
-            renew_count=row.renew_count,
-            cpu_usage=(
-                cached.cpu_usage
-                if cached.status is ContainerStatus.RUNNING
-                else None
-            ),
-            memory_usage=(
-                cached.memory_usage
-                if cached.status is ContainerStatus.RUNNING
-                else None
-            ),
-            auto_test_id=row.auto_test_id,
-            source_business_id=row.source_business_id,
-            task_type=row.task_type,
-        )
-
-    # 保留旧缓存的兼容读取路径：测试或进程升级期间可能只有状态缓存。
-    cached_status = get_cached_status(container_id)
-    if cached_status is not None:
-        return ContainerStatusView(
-            container_id=container_id,
-            service_id=row.service_id,
-            status=cached_status,
-            renew_count=row.renew_count,
-            auto_test_id=row.auto_test_id,
-            source_business_id=row.source_business_id,
-            task_type=row.task_type,
-        )
-
-    return await get_status(row.service_id, enforce_user_policy=False)
+    """Use the same cache freshness policy for admin and user status reads."""
+    return await _get_status_for_row(row)

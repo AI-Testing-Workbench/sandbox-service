@@ -85,6 +85,8 @@ class Constants(Enum):
     DEFAULT_PAGE_SIZE = 20
     #: 同时创建/重建 OpenSandbox 后端的进程内并发上限
     CONTAINER_CREATE_CONCURRENCY_LIMIT = 15
+    #: OpenSandbox 状态列表分页的最大并发数
+    OPENSANDBOX_STATUS_REFRESH_CONCURRENCY = 15
     #: 系统统一时区（UTC+8）
     TIMEZONE = "Asia/Shanghai"
 

@@ -12,6 +12,7 @@ OpenSandbox 集成层（v4 §8）。
 from __future__ import annotations
 
 import ast
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
@@ -197,29 +198,76 @@ class OpenSandboxClient:
 
     async def list_container_ids(self, *, metadata: dict[str, str]) -> list[str]:
         """按 metadata 查询全部沙箱 ID，自动遍历 OpenSandbox 分页结果。"""
+        infos = await self._list_sandbox_infos(metadata)
+        return [info.id for info in infos]
+
+    async def list_container_statuses(
+        self,
+        *,
+        metadata: dict[str, str],
+        semaphore: asyncio.Semaphore | None = None,
+    ) -> dict[str, SandboxStatus]:
+        """List status and transition time for all sandboxes matching metadata."""
+        infos = await self._list_sandbox_infos(metadata, semaphore=semaphore)
+        return {
+            info.id: SandboxStatus(
+                state=info.status.state,
+                reason=info.status.reason,
+                message=info.status.message,
+                transitioned_at=(
+                    _to_timezone_iso(info.status.last_transition_at)
+                    if info.status.last_transition_at is not None
+                    else None
+                ),
+            )
+            for info in infos
+        }
+
+    async def _list_sandbox_infos(
+        self,
+        metadata: dict[str, str],
+        *,
+        semaphore: asyncio.Semaphore | None = None,
+    ) -> list[Any]:
+        """List matching sandbox records with bounded concurrent page reads."""
         try:
-            container_ids: list[str] = []
-            page = 1
+            limit = Constants.OPENSANDBOX_STATUS_REFRESH_CONCURRENCY.value
+            page_limiter = semaphore or asyncio.Semaphore(limit)
             manager = await SandboxManager.create(connection_config=self._config)
             async with manager:
-                while True:
-                    result = await manager.list_sandbox_infos(
-                        SandboxFilter(
-                            metadata=metadata,
-                            page=page,
-                            page_size=_SANDBOX_LIST_PAGE_SIZE,
+                async def fetch_page(page: int) -> tuple[list[Any], int]:
+                    async with page_limiter:
+                        page_result = await manager.list_sandbox_infos(
+                            SandboxFilter(
+                                metadata=metadata,
+                                page=page,
+                                page_size=_SANDBOX_LIST_PAGE_SIZE,
+                            )
                         )
-                    )
-                    for info in result.sandbox_infos:
-                        info_metadata = info.metadata or {}
+                    infos = [
+                        info
+                        for info in page_result.sandbox_infos
                         if all(
-                            info_metadata.get(key) == value
+                            (info.metadata or {}).get(key) == value
                             for key, value in metadata.items()
-                        ):
-                            container_ids.append(info.id)
-                    if not result.pagination.has_next_page:
-                        return container_ids
-                    page += 1
+                        )
+                    ]
+                    return infos, int(page_result.pagination.total_pages)
+
+                first_page, total_pages = await fetch_page(1)
+                total_pages = max(1, total_pages)
+                sandbox_infos = list(first_page)
+                for start_page in range(2, total_pages + 1, limit):
+                    pages = range(start_page, min(start_page + limit, total_pages + 1))
+                    results = await asyncio.gather(
+                        *(fetch_page(page) for page in pages),
+                        return_exceptions=True,
+                    )
+                    for result in results:
+                        if isinstance(result, BaseException):
+                            raise result
+                        sandbox_infos.extend(result[0])
+                return sandbox_infos
         except Exception as exc:  # noqa: BLE001
             logger.error(
                 "OpenSandbox 查询容器列表失败: %s: %s",
@@ -262,6 +310,8 @@ class OpenSandboxClient:
         running_only_endpoint_ports: tuple[int, ...] = (),
         *,
         include_metrics: bool = False,
+        include_endpoints: bool = True,
+        status_override: Optional[SandboxStatus] = None,
     ) -> SandboxRuntimeSnapshot:
         """Fetch status and requested endpoints through one management adapter."""
         from opensandbox.adapters.factory import AdapterFactory
@@ -270,30 +320,32 @@ class OpenSandboxClient:
         sandbox_service = AdapterFactory(self._config).create_sandbox_service()
         metrics_service: object | None = None
         try:
-            try:
-                info = await sandbox_service.get_sandbox_info(container_id)
-            except Exception as exc:  # noqa: BLE001
-                logger.error(
-                    "OpenSandbox 获取运行时快照失败: %s: %s: %s",
-                    container_id,
-                    type(exc).__name__,
-                    exc,
-                )
-                raise _classify(exc, "获取容器运行时快照失败") from exc
+            status = status_override
+            if status is None:
+                try:
+                    info = await sandbox_service.get_sandbox_info(container_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.error(
+                        "OpenSandbox 获取运行时快照失败: %s: %s: %s",
+                        container_id,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    raise _classify(exc, "获取容器运行时快照失败") from exc
 
-            sdk_status = info.status
-            status = SandboxStatus(
-                state=sdk_status.state,
-                reason=sdk_status.reason,
-                message=sdk_status.message,
-                transitioned_at=(
-                    _to_timezone_iso(sdk_status.last_transition_at)
-                    if sdk_status.last_transition_at is not None
-                    else None
-                ),
-            )
-            ports = list(dict.fromkeys(endpoint_ports))
-            if status.state.strip().upper() == "RUNNING":
+                sdk_status = info.status
+                status = SandboxStatus(
+                    state=sdk_status.state,
+                    reason=sdk_status.reason,
+                    message=sdk_status.message,
+                    transitioned_at=(
+                        _to_timezone_iso(sdk_status.last_transition_at)
+                        if sdk_status.last_transition_at is not None
+                        else None
+                    ),
+                )
+            ports = list(dict.fromkeys(endpoint_ports)) if include_endpoints else []
+            if include_endpoints and status.state.strip().upper() == "RUNNING":
                 ports.extend(
                     port for port in running_only_endpoint_ports if port not in ports
                 )
@@ -471,9 +523,9 @@ class OpenSandboxClient:
             # 状态查询失败通常表示 OpenSandbox 不可达；不要继续 resume，
             # 否则一次请求会触发多次连接异常并产生重复日志。
             raise
-        if current is not None and current.state.strip().upper() == "RUNNING":
+        if current.state.strip().upper() == "RUNNING":
             return
-        if current is not None and current.state.strip().upper() == "FAILED":
+        if current.state.strip().upper() == "FAILED":
             raise SandboxFailedError("Failed 状态的容器不能 Resume")
         try:
             sandbox = await Sandbox.resume(
