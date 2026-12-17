@@ -16,6 +16,7 @@ import logging
 import threading
 import time
 import weakref
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Optional, TypeVar
 from urllib.parse import urlsplit, urlunsplit
@@ -86,6 +87,30 @@ _scheduler_cycle_locks_guard = threading.Lock()
 
 _WorkItem = TypeVar("_WorkItem")
 _WorkResult = TypeVar("_WorkResult")
+
+
+@dataclass(frozen=True)
+class _RefreshOutcome:
+    completed: int = 0
+    successful: int = 0
+    failed: int = 0
+    degraded: int = 0
+    retries: int = 0
+    published: int = 0
+    blockers: int = 0
+
+
+@dataclass(frozen=True)
+class StatusRefreshReport:
+    candidates: int
+    completed: int
+    successful: int
+    failed: int
+    degraded: int
+    retries: int
+    published: int
+    blockers: int
+    elapsed_seconds: float
 
 
 def _now() -> datetime:
@@ -513,7 +538,28 @@ async def purge_containers(service_id: Optional[str] = None) -> list[str]:
 # ---------------------------------------------------------------------------
 # T7.4 运行状态刷新（独立；写内存缓存，供管理 API 展示）
 # ---------------------------------------------------------------------------
-async def refresh_status_cache() -> None:
+def _unknown_runtime_snapshot(
+    git_fin_status: Optional[str],
+    previous: Optional[CachedRuntimeStatus],
+) -> CachedRuntimeStatus:
+    return CachedRuntimeStatus(
+        status=resolve_container_status(git_fin_status, ContainerStatus.UNKNOWN),
+        endpoint=previous.endpoint if previous else None,
+        api_url=previous.api_url if previous else None,
+        started_at=previous.started_at if previous else None,
+        cpu_usage=previous.cpu_usage if previous else None,
+        memory_usage=previous.memory_usage if previous else None,
+        git_fin_status=get_public_git_fin_status(git_fin_status),
+        runtime_status=ContainerStatus.UNKNOWN,
+        metrics_sampled_at=previous.metrics_sampled_at if previous else None,
+        novnc_url=previous.novnc_url if previous else None,
+        status_sampled_at=None,
+        endpoint_sampled_at=previous.endpoint_sampled_at if previous else None,
+        backend_state_available=False,
+    )
+
+
+async def refresh_status_cache(*, startup: bool = False) -> StatusRefreshReport:
     """刷新全部活跃容器的运行状态到进程内缓存；清理已不存在容器的缓存项。
 
     状态映射（v4 §8.3）：Running → `running`；Paused/Terminated 及兼容退出态 →
@@ -522,6 +568,7 @@ async def refresh_status_cache() -> None:
     30 秒周期采样，并保留最近一次成功结果。
     单个容器刷新失败不会中断本轮，最终日志会单独统计状态/端点失败数量。
     """
+    started_at = time.monotonic()
     async with session_scope() as session:
         rows = await ContainerRepository(session).list_active()
     versions_before_refresh = {
@@ -541,12 +588,15 @@ async def refresh_status_cache() -> None:
             )
         except Exception as exc:  # noqa: BLE001
             logger.error(
-                "批量状态刷新失败: %s: %s: %s",
+                "批量状态刷新失败: %s: %s",
                 type(exc).__name__,
                 exc,
             )
+    else:
+        batch_statuses = {}
+        batch_status_sampled_at = time.monotonic()
 
-    async def refresh_one(runtime_row: Any) -> tuple[int, int]:
+    async def refresh_one(runtime_row: Any) -> _RefreshOutcome:
         cache_version = versions_before_refresh[runtime_row.container_id]
         previous_runtime = previous_runtimes[runtime_row.container_id]
         # 首轮扫描后重新确认记录仍活跃，并与同服务生命周期操作串行化；否则旧快照
@@ -561,17 +611,20 @@ async def refresh_status_cache() -> None:
                 or current.service_id != runtime_row.service_id
                 or current.deleted_at is not None
             ):
-                return 0, 0
+                return _RefreshOutcome(completed=1)
             if (
                 current.stop_at is None
                 and runtime_cache.version(runtime_row.container_id) != cache_version
             ):
-                return 0, 0
+                return _RefreshOutcome(completed=1)
             current_git_fin_status = getattr(current, "git_fin_status", None)
             runtime: Optional[CachedRuntimeStatus]
             status_batch_failed = batch_statuses is None and current.stop_at is None
             endpoint_failed = False
+            failed_endpoint_fields: frozenset[str] = frozenset()
             row_published_count = 0
+            status_success = False
+            operation_failed = False
             endpoint_backoff_active = runtime_cache.retry_after(
                 runtime_row.container_id,
                 "endpoint",
@@ -589,6 +642,7 @@ async def refresh_status_cache() -> None:
                         False,
                         False,
                     )
+                    status_success = True
                 except SandboxNotFoundError:
                     runtime, missing, failed = (
                         CachedRuntimeStatus(
@@ -599,6 +653,7 @@ async def refresh_status_cache() -> None:
                         False,
                         False,
                     )
+                    status_success = True
                 except Exception as row_exc:  # noqa: BLE001
                     logger.error(
                         "重试停止容器失败: %s: %s: %s",
@@ -615,46 +670,68 @@ async def refresh_status_cache() -> None:
                         False,
                         True,
                     )
+                    operation_failed = True
+                    runtime_cache.record_failure(runtime_row.container_id, "status")
             elif batch_statuses is None:
-                runtime, missing, failed = previous_runtime, False, True
+                runtime = (
+                    _unknown_runtime_snapshot(current_git_fin_status, previous_runtime)
+                    if startup
+                    else previous_runtime
+                )
+                missing, failed = False, True
+                operation_failed = True
                 runtime_cache.record_failure(runtime_row.container_id, "status")
             else:
                 batch_status = batch_statuses.get(runtime_row.container_id)
                 if batch_status is None:
                     # A paginated list can race with create/delete; absence is not an
-                    # item-level NotFound signal, so retain the last known snapshot.
-                    return 0, 0
-                runtime_cache.record_success(runtime_row.container_id, "status")
-                try:
-                    runtime, missing, failed = await _fetch_runtime_status(
-                        runtime_row.service_id,
-                        runtime_row.container_id,
-                        current.container_type,
-                        previous_runtime=previous_runtime,
-                        status_override=batch_status,
-                        status_sampled_at=batch_status_sampled_at,
-                        expected_version=cache_version,
+                    # item-level NotFound signal; startup records unknown and retries later.
+                    runtime = (
+                        _unknown_runtime_snapshot(current_git_fin_status, previous_runtime)
+                        if startup
+                        else previous_runtime
                     )
-                    endpoint_failed = failed
-                except Exception as row_exc:  # noqa: BLE001
-                    # 单个容器异常不得中断本轮刷新；保留已有快照并统计失败数。
-                    logger.error(
-                        "单容器状态刷新失败: %s: %s: %s",
-                        runtime_row.container_id,
-                        type(row_exc).__name__,
-                        row_exc,
-                    )
-                    runtime, missing, failed = (
-                        previous_runtime
-                        or CachedRuntimeStatus(
-                            status=ContainerStatus.UNKNOWN,
-                            runtime_status=ContainerStatus.UNKNOWN,
-                        ),
-                        False,
-                        True,
-                    )
+                    missing, failed = False, True
+                    status_batch_failed = True
+                    operation_failed = True
+                    runtime_cache.record_failure(runtime_row.container_id, "status")
+                else:
+                    runtime_cache.record_success(runtime_row.container_id, "status")
+                    try:
+                        runtime, missing, failed, failed_endpoint_fields = await _fetch_runtime_status(
+                            runtime_row.service_id,
+                            runtime_row.container_id,
+                            current.container_type,
+                            previous_runtime=previous_runtime,
+                            status_override=batch_status,
+                            status_sampled_at=batch_status_sampled_at,
+                            expected_version=cache_version,
+                            clear_failed_endpoints=startup,
+                        )
+                        endpoint_failed = failed
+                        status_success = True
+                    except Exception as row_exc:  # noqa: BLE001
+                        # 单个容器异常不得中断本轮刷新；保留已有快照并统计失败数。
+                        logger.error(
+                            "单容器状态刷新失败: %s: %s: %s",
+                            runtime_row.container_id,
+                            type(row_exc).__name__,
+                            row_exc,
+                        )
+                        runtime = (
+                            previous_runtime
+                            or _unknown_runtime_snapshot(current_git_fin_status, None)
+                        )
+                        missing, failed = False, True
+                        endpoint_failed = True
+                        if startup:
+                            failed_endpoint_fields = frozenset(
+                                {"endpoint", "api_url", "novnc_url"}
+                            )
+                        operation_failed = True
+                        runtime_cache.record_failure(runtime_row.container_id, "endpoint")
 
-            if runtime is not None and not missing and not status_batch_failed:
+            if runtime is not None and not missing and (not status_batch_failed or startup):
                 resolved_status = resolve_container_status(
                     current_git_fin_status,
                     runtime.status,
@@ -678,15 +755,16 @@ async def refresh_status_cache() -> None:
                     runtime_row.container_id,
                     updated_runtime,
                     cache_version,
+                    failed_endpoint_fields=failed_endpoint_fields,
                 ):
                     row_published_count += 1
                     if endpoint_failed:
                         runtime_cache.record_failure(runtime_row.container_id, "endpoint")
                     elif not endpoint_backoff_active:
                         runtime_cache.record_success(runtime_row.container_id, "endpoint")
-            if current.stop_at is not None and not failed:
+            if current.stop_at is not None and status_success:
                 runtime_cache.record_success(runtime_row.container_id, "status")
-            elif batch_statuses is not None and not missing:
+            elif batch_statuses is not None and not missing and status_success:
                 runtime_cache.record_success(runtime_row.container_id, "status")
         if missing:
             # noinspection broad-exception
@@ -700,17 +778,47 @@ async def refresh_status_cache() -> None:
                 )
             # Keep the record and volume for the normal retention lifecycle.
             _discard_cached_status(runtime_row.container_id)
-            return 0, int(failed)
-        return int(row_published_count), int(failed)
+            return _RefreshOutcome(completed=1, successful=1)
+
+        metrics_failed = runtime_cache.retry_after(runtime_row.container_id, "metrics") > 0
+        status_retry = runtime_cache.retry_after(runtime_row.container_id, "status") > 0
+        endpoint_retry = runtime_cache.retry_after(runtime_row.container_id, "endpoint") > 0
+        failed_count = int(operation_failed or not status_success)
+        failed_count += int(endpoint_failed) + int(metrics_failed)
+        degraded = int(operation_failed or not status_success or endpoint_failed or metrics_failed)
+        retries = int(status_retry) + int(endpoint_retry) + int(metrics_failed)
+        return _RefreshOutcome(
+            completed=1,
+            successful=int(status_success),
+            failed=failed_count,
+            degraded=degraded,
+            retries=retries,
+            published=row_published_count,
+        )
 
     refresh_results = await _run_bounded(
         rows,
         refresh_one,
         label="状态刷新",
-        on_error=lambda _: (0, 1),
+        on_error=lambda _: _RefreshOutcome(
+            completed=1,
+            failed=1,
+            degraded=1,
+            retries=1,
+            blockers=int(startup),
+        ),
     )
-    published_count = sum(result[0] for result in refresh_results)
-    failed_count = sum(result[1] for result in refresh_results)
+    report = StatusRefreshReport(
+        candidates=len(rows),
+        completed=sum(result.completed for result in refresh_results),
+        successful=sum(result.successful for result in refresh_results),
+        failed=sum(result.failed for result in refresh_results),
+        degraded=sum(result.degraded for result in refresh_results),
+        retries=sum(result.retries for result in refresh_results),
+        published=sum(result.published for result in refresh_results),
+        blockers=sum(result.blockers for result in refresh_results),
+        elapsed_seconds=time.monotonic() - started_at,
+    )
     # Snapshot cache versions before reading active IDs. If a lifecycle action
     # changes a cache after this point, the stale-ID sweep must leave it alone.
     versions_before_prune = runtime_cache.version_snapshot()
@@ -720,13 +828,36 @@ async def refresh_status_cache() -> None:
             for row in await ContainerRepository(session).list_active()
         }
     stale = runtime_cache.prune(latest_active_ids, versions_before_prune)
-    if rows or stale:
+    if startup:
         logger.info(
-            "状态刷新: 更新 %d 个容器状态，更新失败 %d 个，清理 %d 个失效项",
-            published_count,
-            failed_count,
+            "启动运行数据刷新: candidates=%d completed=%d successful=%d failed=%d "
+            "degraded=%d retries=%d published=%d blockers=%d elapsed_ms=%.1f",
+            report.candidates,
+            report.completed,
+            report.successful,
+            report.failed,
+            report.degraded,
+            report.retries,
+            report.published,
+            report.blockers,
+            report.elapsed_seconds * 1000,
+        )
+    elif rows or stale:
+        logger.info(
+            "状态刷新: 候选 %d，完成 %d，成功 %d，失败 %d，降级 %d，重试 %d，"
+            "更新 %d，清理 %d 个失效项",
+            report.candidates,
+            report.completed,
+            report.successful,
+            report.failed,
+            report.degraded,
+            report.retries,
+            report.published,
             len(stale),
         )
+    if startup and report.blockers:
+        raise RuntimeError("startup SQLite refresh failed")
+    return report
 
 
 async def _fetch_status(container_id: str) -> tuple[ContainerStatus, bool]:
@@ -768,7 +899,8 @@ async def _fetch_runtime_status(
     status_override: SandboxStatus,
     status_sampled_at: Optional[float] = None,
     expected_version: int,
-) -> tuple[Optional[CachedRuntimeStatus], bool, bool]:
+    clear_failed_endpoints: bool = False,
+) -> tuple[Optional[CachedRuntimeStatus], bool, bool, frozenset[str]]:
     """Refresh status, expired endpoints, and due metrics independently."""
     sampled_at = time.monotonic()
     runtime_status = map_runtime_state(status_override.state)
@@ -821,10 +953,15 @@ async def _fetch_runtime_status(
             expected_version=expected_version,
         )
     except SandboxNotFoundError:
-        return None, True, False
+        return None, True, False, frozenset()
     except OpenSandboxError as exc:
         logger.error("状态刷新失败: %s: %s", container_id, exc)
-        return status_only_runtime(), False, True
+        failed_fields = (
+            frozenset({"endpoint", "api_url", "novnc_url"})
+            if clear_failed_endpoints
+            else frozenset()
+        )
+        return status_only_runtime(), False, True, failed_fields
     except Exception as exc:  # noqa: BLE001
         logger.error(
             "状态刷新失败: %s: %s: %s",
@@ -832,7 +969,12 @@ async def _fetch_runtime_status(
             type(exc).__name__,
             exc,
         )
-        return status_only_runtime(), False, True
+        failed_fields = (
+            frozenset({"endpoint", "api_url", "novnc_url"})
+            if clear_failed_endpoints
+            else frozenset()
+        )
+        return status_only_runtime(), False, True, failed_fields
 
     metrics: Optional[SandboxMetrics] = None
     metrics_attempted = metrics_due and runtime_status is ContainerStatus.RUNNING
@@ -852,7 +994,7 @@ async def _fetch_runtime_status(
                 fetch_metrics,
             )
         except SandboxNotFoundError:
-            return None, True, False
+            return None, True, False, frozenset()
         except Exception as exc:  # noqa: BLE001 Metrics remain optional runtime data.
             runtime_cache.record_failure(container_id, "metrics")
             logger.debug(
@@ -868,6 +1010,7 @@ async def _fetch_runtime_status(
                 runtime_cache.record_failure(container_id, "metrics")
 
     failed = False
+    failed_endpoint_fields: set[str] = set()
     ssh_port = Constants.CONTAINER_SSH_PORT.value
     endpoint = previous_runtime.endpoint if previous_runtime else None
     endpoint_sampled_at = (
@@ -875,11 +1018,15 @@ async def _fetch_runtime_status(
     )
     ssh_error = snapshot.endpoint_errors.get(ssh_port)
     if isinstance(ssh_error, SandboxNotFoundError):
-        return None, True, False
+        return None, True, False, frozenset()
     if endpoints_due:
         if ssh_error is not None:
             logger.error("状态刷新获取端点失败: %s: %s", container_id, ssh_error)
             failed = True
+            if clear_failed_endpoints:
+                endpoint = None
+                endpoint_sampled_at = None
+                failed_endpoint_fields.add("endpoint")
         else:
             ssh_endpoint = snapshot.endpoints.get(ssh_port)
             endpoint = ssh_endpoint.endpoint if ssh_endpoint is not None else None
@@ -894,7 +1041,7 @@ async def _fetch_runtime_status(
         api_port = Constants.CONTAINER_TSCODE_API_PORT.value
         api_error = snapshot.endpoint_errors.get(api_port)
         if isinstance(api_error, SandboxNotFoundError):
-            return None, True, False
+            return None, True, False, frozenset()
         if endpoints_due:
             api_endpoint = snapshot.endpoints.get(api_port)
             if api_error is None:
@@ -905,13 +1052,22 @@ async def _fetch_runtime_status(
                 )
             else:
                 failed = True
+                if clear_failed_endpoints:
+                    api_url = None
+                    failed_endpoint_fields.add("api_url")
 
     novnc_url = previous_runtime.novnc_url if previous_runtime else None
     if endpoints_due:
-        novnc_endpoint = snapshot.endpoints.get(_container.NOVNC_PORT)
-        novnc_url = _container.build_novnc_url(
-            novnc_endpoint.endpoint if novnc_endpoint is not None else None
-        )
+        novnc_error = snapshot.endpoint_errors.get(_container.NOVNC_PORT)
+        if novnc_error is not None and clear_failed_endpoints:
+            novnc_url = None
+            failed = True
+            failed_endpoint_fields.add("novnc_url")
+        else:
+            novnc_endpoint = snapshot.endpoints.get(_container.NOVNC_PORT)
+            novnc_url = _container.build_novnc_url(
+                novnc_endpoint.endpoint if novnc_endpoint is not None else None
+            )
         if not failed and api_error is None:
             endpoint_sampled_at = sampled_at
 
@@ -954,6 +1110,7 @@ async def _fetch_runtime_status(
         ),
         False,
         failed,
+        frozenset(failed_endpoint_fields),
     )
 
 
@@ -1006,12 +1163,12 @@ def _mark_container_transition_requested(
 # ---------------------------------------------------------------------------
 # T7.5 补偿
 # ---------------------------------------------------------------------------
-async def compensate() -> list[str]:
+async def compensate(*, startup: bool = False) -> list[str]:
     """进程启动后补齐生命周期状态，不执行孤儿容器清理。
 
     幂等：扫描范围排除已完成动作，不重复触发业务删除/物理删除。
     """
-    done = await _run_cycle()
+    done = await _run_cycle(startup=startup)
     if done:
         logger.info("补偿完成：处理 %d 项", len(done))
     return done
@@ -1022,13 +1179,15 @@ async def run_cycle() -> list[str]:
     return await _run_cycle()
 
 
-async def _run_cycle() -> list[str]:
+async def _run_cycle(*, startup: bool = False) -> list[str]:
     async with _scheduler_cycle_lock():
         # noinspection broad-exception
         try:
             service_ids = await _cycle_service_ids()
         except Exception:  # noqa: BLE001
             logger.exception("Scheduler 候选扫描失败")
+            if startup:
+                raise
             service_ids = []
 
         async def process_service(
@@ -1087,27 +1246,33 @@ async def _run_cycle() -> list[str]:
         # noinspection broad-exception
         try:
             # The global barrier preserves cleanup-before-status-refresh semantics.
-            await refresh_status_cache()
+            if startup:
+                await refresh_status_cache(startup=True)
+            else:
+                await refresh_status_cache()
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
             logger.exception("Scheduler 步骤失败: refresh_status_cache")
+            if startup:
+                raise
         return done
 
 
 # ---------------------------------------------------------------------------
 # T7.1 定时循环
 # ---------------------------------------------------------------------------
-async def run_loop() -> None:
+async def run_loop(*, startup_already_compensated: bool = False) -> None:
     """单实例后台循环：启动补偿并周期执行生命周期和状态刷新。
 
     周期：`TA_SS_SCHEDULER_POLL_INTERVAL_SECONDS`（v4 §13.1）。
     """
-    # noinspection broad-exception
-    try:
-        await compensate()
-    except Exception:  # noqa: BLE001
-        logger.exception("启动后初次调度失败")
+    if not startup_already_compensated:
+        # noinspection broad-exception
+        try:
+            await compensate()
+        except Exception:  # noqa: BLE001
+            logger.exception("启动后初次调度失败")
     interval = settings.scheduler_poll_interval_seconds
     while True:
         await asyncio.sleep(interval)

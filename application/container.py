@@ -136,6 +136,7 @@ __all__ = [
     "replace_container",
     "get_opensandbox_client",
     "get_filebrowser_client",
+    "close_cached_clients",
     "lifecycle_guard",
     "cleanup_volume_for_container",
     "mark_missing_container_business_deleted",
@@ -924,6 +925,13 @@ def get_filebrowser_client() -> FileBrowserClient:
         client = FileBrowserClient()
         _filebrowser_client = client
     return client
+
+
+def close_cached_clients() -> None:
+    """Drop lazy clients after their individual requests and sandboxes are closed."""
+    global _opensandbox_client, _filebrowser_client
+    _opensandbox_client = None
+    _filebrowser_client = None
 
 
 def _now() -> datetime:

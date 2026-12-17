@@ -129,6 +129,8 @@ class RuntimeCache:
         container_id: str,
         runtime: CachedRuntimeStatus,
         expected_version: int,
+        *,
+        failed_endpoint_fields: frozenset[str] = frozenset(),
     ) -> bool:
         """Publish only if no lifecycle action invalidated the fetched result."""
         with self._lock:
@@ -137,6 +139,10 @@ class RuntimeCache:
                 return False
 
             should_publish = True
+            degraded_status = (
+                not runtime.backend_state_available
+                and runtime.status_sampled_at is None
+            )
             transition = self._transition_targets.get(container_id)
             if transition is not None and transition[0] == current_version:
                 target = transition[1]
@@ -157,16 +163,30 @@ class RuntimeCache:
                     self._transition_targets.pop(container_id, None)
 
             if should_publish:
+                if failed_endpoint_fields:
+                    runtime = replace(
+                        runtime,
+                        endpoint=(
+                            None if "endpoint" in failed_endpoint_fields else runtime.endpoint
+                        ),
+                        api_url=None if "api_url" in failed_endpoint_fields else runtime.api_url,
+                        novnc_url=(
+                            None
+                            if "novnc_url" in failed_endpoint_fields
+                            else runtime.novnc_url
+                        ),
+                        endpoint_sampled_at=None,
+                    )
                 current = self._runtimes.get(container_id)
                 if current is not None:
-                    status_is_newer = (
+                    status_is_newer = degraded_status or (
                         runtime.status_sampled_at is not None
                         and (
                             current.status_sampled_at is None
                             or runtime.status_sampled_at >= current.status_sampled_at
                         )
                     )
-                    endpoint_is_newer = (
+                    endpoint_is_newer = bool(failed_endpoint_fields) or (
                         runtime.endpoint_sampled_at is not None
                         and (
                             current.endpoint_sampled_at is None
@@ -203,21 +223,31 @@ class RuntimeCache:
                             else current.backend_state_available
                         ),
                         endpoint=(
-                            runtime.endpoint if endpoint_is_newer else current.endpoint
+                            None
+                            if "endpoint" in failed_endpoint_fields
+                            else (runtime.endpoint if endpoint_is_newer else current.endpoint)
                         ),
                         api_url=(
-                            runtime.api_url if endpoint_is_newer else current.api_url
+                            None
+                            if "api_url" in failed_endpoint_fields
+                            else (runtime.api_url if endpoint_is_newer else current.api_url)
                         ),
                         novnc_url=(
-                            runtime.novnc_url if endpoint_is_newer else current.novnc_url
+                            None
+                            if "novnc_url" in failed_endpoint_fields
+                            else (runtime.novnc_url if endpoint_is_newer else current.novnc_url)
                         ),
                         endpoint_sampled_at=(
-                            runtime.endpoint_sampled_at
+                            None
+                            if failed_endpoint_fields
+                            else runtime.endpoint_sampled_at
                             if endpoint_is_newer
                             else current.endpoint_sampled_at
                         ),
                         cpu_usage=(
-                            None
+                            current.cpu_usage
+                            if degraded_status
+                            else None
                             if status_is_newer
                             and runtime.runtime_status is not ContainerStatus.RUNNING
                             else (
@@ -227,7 +257,9 @@ class RuntimeCache:
                             )
                         ),
                         memory_usage=(
-                            None
+                            current.memory_usage
+                            if degraded_status
+                            else None
                             if status_is_newer
                             and runtime.runtime_status is not ContainerStatus.RUNNING
                             else (
@@ -237,7 +269,9 @@ class RuntimeCache:
                             )
                         ),
                         metrics_sampled_at=(
-                            None
+                            current.metrics_sampled_at
+                            if degraded_status
+                            else None
                             if status_is_newer
                             and runtime.runtime_status is not ContainerStatus.RUNNING
                             else (
@@ -287,6 +321,16 @@ class RuntimeCache:
             self._clear_failures_locked(container_id)
             self._invalidate_status_lists_locked()
 
+    def restore_runtime(self, container_id: str, runtime: CachedRuntimeStatus) -> None:
+        """Seed validated startup data without restoring transient coordination state."""
+        with self._lock:
+            self._versions[container_id] = self._versions.get(container_id, 0) + 1
+            self._transition_targets.pop(container_id, None)
+            self._statuses[container_id] = runtime.status
+            self._runtimes[container_id] = runtime
+            self._clear_failures_locked(container_id)
+            self._invalidate_status_lists_locked()
+
     def mark_stopped(self, container_id: str) -> None:
         with self._lock:
             self._versions[container_id] = self._versions.get(container_id, 0) + 1
@@ -331,6 +375,16 @@ class RuntimeCache:
         task = self.schedule_singleflight(key, factory)
         return await asyncio.shield(task)
 
+    async def cancel_pending_refreshes(self) -> None:
+        """Cancel read-only upstream refreshes before application resources close."""
+        with self._lock:
+            tasks = list(self._refresh_tasks.values())
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     def schedule_singleflight(
         self,
         key: tuple[str, str, str, int],
@@ -347,6 +401,7 @@ class RuntimeCache:
 
                 task = asyncio.create_task(run_factory())
                 self._refresh_tasks[key] = task
+
                 def remove_completed(completed: asyncio.Task[Any]) -> None:
                     self._remove_task(key, completed)
 
@@ -364,12 +419,14 @@ class RuntimeCache:
         """Return one concurrency budget for all OpenSandbox status refreshes."""
         loop = asyncio.get_running_loop()
         with self._lock:
-            if self._status_semaphore is None or self._semaphore_loop is not loop:
+            semaphore = self._status_semaphore
+            if semaphore is None or self._semaphore_loop is not loop:
                 self._semaphore_loop = loop
-                self._status_semaphore = asyncio.Semaphore(
+                semaphore = asyncio.Semaphore(
                     Constants.OPENSANDBOX_STATUS_REFRESH_CONCURRENCY.value
                 )
-            return self._status_semaphore
+                self._status_semaphore = semaphore
+            return semaphore
 
     def retry_after(self, container_id: str, category: str) -> float:
         with self._lock:

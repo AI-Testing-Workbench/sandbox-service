@@ -14,7 +14,9 @@ import asyncio
 import logging
 import re
 import secrets
+import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -23,8 +25,11 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 
 from config import settings
+from application.runtime_cache import runtime_cache
+from application.runtime_snapshot import RuntimeSnapshotStore
 from domain.errors import AppError
-from infra.db import dispose_db, init_db
+from infra.db import dispose_db, init_db, session_scope
+from infra.repositories import ContainerRepository
 from interfaces.admin.containers import router as admin_container_router
 from interfaces.admin.images import router as admin_image_router
 from interfaces.admin.state import router as admin_state_router
@@ -35,12 +40,13 @@ from interfaces.robot import router as robot_router
 from interfaces.user.containers import router as user_container_router
 from interfaces.user.users import router as user_user_router
 from interfaces.volume import router as volume_router
-from scheduler.lifecycle import run_loop
+from scheduler.lifecycle import compensate, run_loop
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "create_app"
+    "create_app",
+    "mark_app_stopping",
 ]
 
 _DOC_PATHS = {"/docs", "/redoc", "/openapi.json"}
@@ -140,36 +146,206 @@ _OPENAPI_PROPERTY_ORDERS = {
 }
 
 
-def create_app() -> FastAPI:
-    """构建 FastAPI 应用（REST 业务端点 + 错误映射 + 文档登录保护）。"""
-    @asynccontextmanager
-    async def lifespan(apps: FastAPI):
-        _ = apps
+@dataclass
+class _ReadinessState:
+    phase: str = "starting"
+    blocker: str | None = None
+
+
+def mark_app_stopping(app: Any) -> None:
+    """Reject new HTTP work before the server begins its graceful shutdown."""
+    readiness = getattr(getattr(app, "state", None), "readiness", None)
+    if isinstance(readiness, _ReadinessState):
+        readiness.phase = "stopping"
+
+
+def _startup_is_active(app: FastAPI) -> bool:
+    return app.state.readiness.phase == "starting"
+
+
+async def _read_container_rows() -> tuple[list[Any], int]:
+    async with session_scope() as session:
+        rows = await ContainerRepository(session).list_all()
+    active_rows = [row for row in rows if row.deleted_at is None]
+    return active_rows, len(rows) - len(active_rows)
+
+
+async def _initialize_service(app: FastAPI) -> None:
+    readiness: _ReadinessState = app.state.readiness
+    startup_started = time.monotonic()
+    stage = "test_volume"
+    try:
         if settings.deployment_env == "test" and settings.filebrowser_enabled:
             from application.container import get_filebrowser_client
             from application.volume_storage import ensure_test_root_directory
 
+            phase_started = time.monotonic()
+            logger.info("启动阶段开始: test_volume_root")
             await asyncio.to_thread(
                 ensure_test_root_directory,
                 get_filebrowser_client(),
             )
+            logger.info(
+                "启动阶段完成: test_volume_root elapsed_ms=%.1f",
+                (time.monotonic() - phase_started) * 1000,
+            )
+        if not _startup_is_active(app):
+            return
+
+        stage = "sqlite_migrations"
+        logger.info("启动阶段开始: sqlite_migrations")
+        phase_started = time.monotonic()
         await init_db()
-        scheduler_task = asyncio.create_task(run_loop(), name="sandbox-scheduler")
+        app.state.database_initialized = True
+        logger.info(
+            "启动阶段完成: sqlite_migrations elapsed_ms=%.1f",
+            (time.monotonic() - phase_started) * 1000,
+        )
+        if not _startup_is_active(app):
+            return
+
+        stage = "snapshot_reconciliation"
+        phase_started = time.monotonic()
+        active_rows, business_deleted_count = await _read_container_rows()
+        snapshot_store: RuntimeSnapshotStore = app.state.runtime_snapshot_store
+        snapshot_report = await asyncio.to_thread(snapshot_store.restore, active_rows)
+        logger.info(
+            "启动快照对账: instance=%s active=%d business_deleted=%d found=%s "
+            "valid=%s restored=%d discarded=%d stale_fields=%d reason=%s elapsed_ms=%.1f",
+            settings.deployment_env,
+            len(active_rows),
+            business_deleted_count,
+            snapshot_report.found,
+            snapshot_report.valid,
+            snapshot_report.restored,
+            snapshot_report.discarded,
+            snapshot_report.stale_fields,
+            snapshot_report.reason or "none",
+            (time.monotonic() - phase_started) * 1000,
+        )
+        if not _startup_is_active(app):
+            return
+
+        stage = "scheduler_compensation_and_refresh"
+        phase_started = time.monotonic()
+        logger.info(
+            "启动阶段开始: scheduler_compensation_and_refresh candidates=%d",
+            len(active_rows),
+        )
+        completed_actions = await compensate(startup=True)
+        logger.info(
+            "启动阶段完成: scheduler_compensation_and_refresh candidates=%d "
+            "lifecycle_actions=%d elapsed_ms=%.1f",
+            len(active_rows),
+            len(completed_actions),
+            (time.monotonic() - phase_started) * 1000,
+        )
+
+        if not _startup_is_active(app):
+            return
+        stage = "scheduler_start"
+        scheduler_task = asyncio.create_task(
+            run_loop(startup_already_compensated=True),
+            name="sandbox-scheduler",
+        )
+        app.state.scheduler_task = scheduler_task
+        readiness.blocker = None
+        readiness.phase = "ready"
+        logger.info(
+            "服务就绪: phase=READY elapsed_ms=%.1f blocker=none",
+            (time.monotonic() - startup_started) * 1000,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 Necessary startup failures keep all HTTP paths unavailable.
+        readiness.blocker = f"{stage}:{type(exc).__name__}"
+        readiness.phase = "failed"
+        logger.exception(
+            "服务启动受阻: stage=%s blocker=%s elapsed_ms=%.1f",
+            stage,
+            readiness.blocker,
+            (time.monotonic() - startup_started) * 1000,
+        )
+
+
+async def _shutdown_service(app: FastAPI) -> None:
+    mark_app_stopping(app)
+    initialization_task: asyncio.Task[None] | None = app.state.initialization_task
+    if initialization_task is not None:
+        # Complete SQLite migrations and startup refreshes before closing their resources.
+        if not initialization_task.done():
+            await asyncio.gather(initialization_task, return_exceptions=True)
+
+    scheduler_task: asyncio.Task[None] | None = app.state.scheduler_task
+    if scheduler_task is not None and not scheduler_task.done():
+        scheduler_task.cancel()
+        result = await asyncio.gather(scheduler_task, return_exceptions=True)
+        if result and isinstance(result[0], Exception):
+            logger.error("Scheduler 停止异常: %s", type(result[0]).__name__)
+
+    # noinspection broad-exception
+    try:
+        await runtime_cache.cancel_pending_refreshes()
+    except Exception:  # noqa: BLE001
+        logger.exception("关闭运行状态刷新任务失败")
+    # noinspection broad-exception
+    try:
+        from application.container import close_cached_clients
+
+        close_cached_clients()
+    except Exception:  # noqa: BLE001
+        logger.exception("释放 OpenSandbox/FileBrowser 客户端失败")
+
+    # noinspection broad-exception
+    try:
+        if app.state.database_initialized:
+            active_rows, _ = await _read_container_rows()
+            snapshot_store: RuntimeSnapshotStore = app.state.runtime_snapshot_store
+            entry_count = await asyncio.to_thread(snapshot_store.save, active_rows)
+            logger.info(
+                "停机运行快照保存完成: instance=%s entries=%d",
+                settings.deployment_env,
+                entry_count,
+            )
+    except Exception:  # noqa: BLE001 Preserve the last complete snapshot on failure.
+        logger.exception("停机运行快照保存失败；保留上一次完整快照")
+    finally:
+        # noinspection broad-exception
+        try:
+            await dispose_db()
+        except Exception:  # noqa: BLE001
+            logger.exception("关闭 SQLite 连接池失败")
+
+
+def create_app() -> FastAPI:
+    """构建 FastAPI 应用（REST 业务端点 + 错误映射 + 文档登录保护）。"""
+    @asynccontextmanager
+    async def lifespan(apps: FastAPI):
+        apps.state.readiness.phase = "starting"
+        apps.state.readiness.blocker = None
+        apps.state.initialization_task = None
+        apps.state.scheduler_task = None
+        apps.state.database_initialized = False
+        initialization_task = asyncio.create_task(
+            _initialize_service(apps),
+            name="service-initialization",
+        )
+        apps.state.initialization_task = initialization_task
         try:
             yield
         finally:
-            scheduler_task.cancel()
-            try:
-                await scheduler_task
-            except asyncio.CancelledError:
-                pass
-            await dispose_db()
+            await _shutdown_service(apps)
 
     app = FastAPI(
         title="TestAgent Cloud 云端沙箱",
         version="1.4.1",
         lifespan=lifespan,
     )
+    app.state.readiness = _ReadinessState()
+    app.state.initialization_task = None
+    app.state.scheduler_task = None
+    app.state.database_initialized = False
+    app.state.runtime_snapshot_store = RuntimeSnapshotStore(settings.deployment_env)
     app.include_router(user_container_router)
     app.include_router(user_user_router)
     app.include_router(admin_image_router)
@@ -231,6 +407,23 @@ def create_app() -> FastAPI:
                 status_code=401,
                 content={"code": "unauthorized", "message": "未认证"},
                 headers={"WWW-Authenticate": 'Basic realm="docs"'},
+            )
+        return await call_next(request)
+
+    @app.middleware("http")
+    async def _readiness_gate(request: Request, call_next):
+        readiness: _ReadinessState = app.state.readiness
+        if readiness.phase != "ready":
+            if readiness.phase == "starting":
+                message = "服务初始化中"
+            elif readiness.phase == "stopping":
+                message = "服务正在关闭"
+            else:
+                message = "服务初始化失败"
+            return JSONResponse(
+                status_code=503,
+                content={"code": "service_unavailable", "message": message},
+                headers={"Retry-After": "1"},
             )
         return await call_next(request)
 

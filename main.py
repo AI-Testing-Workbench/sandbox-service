@@ -51,14 +51,23 @@ def main() -> None:
     logger.info("REST API 启动于: http://127.0.0.1:%s", settings.rest_api_port)
     import uvicorn
 
-    from interfaces.app import create_app  # noqa: PLC0415
+    from interfaces.app import create_app, mark_app_stopping  # noqa: PLC0415
 
-    uvicorn.run(
-        create_app(),
-        host="0.0.0.0",
-        port=settings.rest_api_port,
-        log_level=settings.log_level.lower(),
-    )
+    app = create_app()
+
+    class _ReadinessServer(uvicorn.Server):
+        def handle_exit(self, sig, frame):  # noqa: ANN001
+            mark_app_stopping(app)
+            super().handle_exit(sig, frame)
+
+    _ReadinessServer(
+        uvicorn.Config(
+            app,
+            host="0.0.0.0",
+            port=settings.rest_api_port,
+            log_level=settings.log_level.lower(),
+        )
+    ).run()
 
 
 if __name__ == "__main__":
