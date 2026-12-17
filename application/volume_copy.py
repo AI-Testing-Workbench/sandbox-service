@@ -8,7 +8,12 @@ import logging
 
 from application.volume_paths import VolumePathPlan
 from application.volume_storage import prepare_volume_directories
-from infra.filebrowser import FileBrowserClient, FileBrowserNotFoundError
+from infra.filebrowser import (
+    FileBrowserClient,
+    FileBrowserCopyFailureKind,
+    FileBrowserCopyRequestItem,
+    FileBrowserNotFoundError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,18 +42,54 @@ def copy_service_volumes_best_effort(
         (source_mount.filebrowser_path, target_mount.filebrowser_path)
         for source_mount, target_mount in zip(source.mount_paths, target.mount_paths)
     ]
+    mount_paths_by_resource = {
+        (source_mount.filebrowser_path, target_mount.filebrowser_path): source_mount.mount_path
+        for source_mount, target_mount in zip(source.mount_paths, target.mount_paths)
+    }
     try:
-        client.copy_resources(resources)
-        return True
+        result = client.copy_resources(resources)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
-            "FileBrowser 来源卷复制失败，继续创建并恢复目标挂载目录: source=%s, target=%s, error=%s",
-            source.service_path,
-            target.service_path,
+            "FileBrowser 来源卷复制失败，继续创建并恢复目标挂载目录: error=%s",
             type(exc).__name__,
         )
         _reset_target_directories(client, target)
         return False
+
+    def mount_path_for(request: FileBrowserCopyRequestItem) -> str:
+        return mount_paths_by_resource.get(
+            (request.from_path, request.to_path),
+            "<unknown>",
+        )
+
+    skipped = [
+        item
+        for item in result.failed
+        if item.kind == FileBrowserCopyFailureKind.SOURCE_MISSING
+    ]
+    failures = [
+        item
+        for item in result.failed
+        if item.kind != FileBrowserCopyFailureKind.SOURCE_MISSING
+    ]
+    succeeded_mounts = [mount_path_for(item.request) for item in result.succeeded]
+    skipped_mounts = [mount_path_for(item.request) for item in skipped]
+    failed_mounts = [
+        f"{mount_path_for(item.request)}: {item.error}" for item in failures
+    ]
+    logger.info(
+        "FileBrowser 来源卷复制结果: 成功=%s[%s], 源缺失跳过=%s[%s], 真实失败=%s[%s]",
+        len(result.succeeded),
+        ",".join(succeeded_mounts) or "-",
+        len(skipped),
+        ",".join(skipped_mounts) or "-",
+        len(failures),
+        "; ".join(failed_mounts) or "-",
+    )
+    if failures:
+        _reset_target_directories(client, target)
+        return False
+    return True
 
 
 def _reset_target_directories(client: FileBrowserClient, target: VolumePathPlan) -> None:

@@ -3,14 +3,62 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Mapping, Optional
 
 __all__ = [
+    "FileBrowserCopyFailureKind",
+    "FileBrowserCopyRequestItem",
+    "FileBrowserCopySuccessItem",
+    "FileBrowserCopyFailureItem",
+    "FileBrowserCopyResult",
     "FileBrowserResource",
     "FileBrowserItem",
     "FileBrowserItems",
     "FileBrowserShare",
 ]
+
+
+class FileBrowserCopyFailureKind(str, Enum):
+    """分类复制失败，只有精确的来源缺失错误可跳过。"""
+
+    SOURCE_MISSING = "source_missing"
+    OTHER = "other"
+
+
+@dataclass(frozen=True)
+class FileBrowserCopyRequestItem:
+    """多资源复制请求中的单个来源/目标路径对。"""
+
+    from_source: str
+    from_path: str
+    to_source: str
+    to_path: str
+
+
+@dataclass(frozen=True)
+class FileBrowserCopySuccessItem:
+    """FileBrowser 确认复制成功的请求项。"""
+
+    request: FileBrowserCopyRequestItem
+
+
+@dataclass(frozen=True)
+class FileBrowserCopyFailureItem:
+    """FileBrowser 返回的单项复制失败及其保守分类。"""
+
+    request: FileBrowserCopyRequestItem
+    error: str
+    kind: FileBrowserCopyFailureKind
+
+
+@dataclass(frozen=True)
+class FileBrowserCopyResult:
+    """FileBrowser 多资源复制的逐项结果。"""
+
+    status_code: int
+    succeeded: tuple[FileBrowserCopySuccessItem, ...]
+    failed: tuple[FileBrowserCopyFailureItem, ...]
 
 
 @dataclass(frozen=True)

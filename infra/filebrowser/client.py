@@ -10,12 +10,18 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import Counter
 from typing import Any, Mapping, Optional, Sequence
 from urllib.parse import quote, urlsplit
 
 import requests
 
 from infra.filebrowser.types import (
+    FileBrowserCopyFailureItem,
+    FileBrowserCopyFailureKind,
+    FileBrowserCopyRequestItem,
+    FileBrowserCopyResult,
+    FileBrowserCopySuccessItem,
     FileBrowserItem,
     FileBrowserItems,
     FileBrowserResource,
@@ -35,6 +41,11 @@ __all__ = [
     "FileBrowserTransportError",
     "FileBrowserResponseError",
     "FileBrowserPartialCopyError",
+    "FileBrowserCopyFailureKind",
+    "FileBrowserCopyRequestItem",
+    "FileBrowserCopySuccessItem",
+    "FileBrowserCopyFailureItem",
+    "FileBrowserCopyResult",
     "FileBrowserClient",
 ]
 
@@ -43,6 +54,7 @@ FILEBROWSER_SOURCE = "根目录"
 _RESOURCES_ENDPOINT = "resources"
 _ITEMS_ENDPOINT = "resources/items"
 _SHARE_ENDPOINT = "share"
+_COPY_SOURCE_MISSING_ERROR = "could not resolve source path"
 
 
 class FileBrowserError(Exception):
@@ -214,19 +226,23 @@ class FileBrowserClient:
         """删除目录的语义别名。"""
         return self.delete_resource(path)
 
-    def copy_resources(self, resources: Sequence[tuple[str, str]]) -> None:
-        """递归复制资源路径对；部分成功响应视为整体失败。"""
+    def copy_resources(
+        self,
+        resources: Sequence[tuple[str, str]],
+    ) -> FileBrowserCopyResult:
+        """递归复制资源路径对并保留 FileBrowser 的逐项结果。"""
         if not resources:
             raise ValueError("FileBrowser 复制列表不能为空")
-        items = [
-            {
-                "fromSource": self.SOURCE,
-                "fromPath": _validate_path(source_path),
-                "toSource": self.SOURCE,
-                "toPath": _validate_path(target_path),
-            }
+        request_items = tuple(
+            FileBrowserCopyRequestItem(
+                from_source=self.SOURCE,
+                from_path=_validate_path(source_path),
+                to_source=self.SOURCE,
+                to_path=_validate_path(target_path),
+            )
             for source_path, target_path in resources
-        ]
+        )
+        items = [_copy_request_payload(item) for item in request_items]
         response = self._request(
             "PATCH",
             _RESOURCES_ENDPOINT,
@@ -234,19 +250,11 @@ class FileBrowserClient:
             json_body={"action": "copy", "overwrite": False, "rename": False, "items": items},
             retryable=False,
         )
+        if response is None or response.status_code not in (200, 207):
+            logger.warning("FileBrowser 目录复制返回了不支持的响应状态")
+            raise FileBrowserPartialCopyError("FileBrowser 目录复制响应格式错误")
         payload = self._json_object(response, "复制资源")
-        succeeded = payload.get("succeeded")
-        failed = payload.get("failed")
-        if (
-            response is None
-            or response.status_code != 200
-            or not isinstance(succeeded, list)
-            or len(succeeded) != len(items)
-            or not isinstance(failed, list)
-            or failed
-        ):
-            logger.warning("FileBrowser 目录复制部分失败或响应不完整")
-            raise FileBrowserPartialCopyError("FileBrowser 目录复制未完整成功")
+        return _parse_copy_response(response.status_code, payload, request_items)
 
     def create_share(self, path: str) -> FileBrowserShare:
         """为指定目录创建永久普通分享，返回 FileBrowser 生成的 hash。"""
@@ -592,6 +600,110 @@ def _validate_path(path: str) -> str:
     if any(segment in (".", "..") for segment in path.split("/")):
         raise ValueError("FileBrowser 路径不得包含路径穿越段")
     return path
+
+
+def _copy_request_payload(item: FileBrowserCopyRequestItem) -> dict[str, str]:
+    return {
+        "fromSource": item.from_source,
+        "fromPath": item.from_path,
+        "toSource": item.to_source,
+        "toPath": item.to_path,
+    }
+
+
+def _copy_request_key(item: FileBrowserCopyRequestItem) -> tuple[str, str, str, str]:
+    return item.from_source, item.from_path, item.to_source, item.to_path
+
+
+def _parse_copy_response(
+    status_code: int,
+    payload: Mapping[str, Any],
+    requested: tuple[FileBrowserCopyRequestItem, ...],
+) -> FileBrowserCopyResult:
+    succeeded_payload = payload.get("succeeded")
+    failed_payload = payload.get("failed")
+    if not isinstance(succeeded_payload, list) or not isinstance(failed_payload, list):
+        raise _invalid_copy_response()
+
+    remaining = Counter(_copy_request_key(item) for item in requested)
+    succeeded: list[FileBrowserCopySuccessItem] = []
+    failed: list[FileBrowserCopyFailureItem] = []
+
+    for raw_item in succeeded_payload:
+        request_item = _parse_copy_request_item(raw_item)
+        _consume_copy_request(request_item, remaining)
+        succeeded.append(FileBrowserCopySuccessItem(request=request_item))
+
+    for raw_item in failed_payload:
+        request_item = _parse_copy_request_item(raw_item)
+        error = raw_item.get("error")
+        if not isinstance(error, str):
+            raise _invalid_copy_response()
+        _consume_copy_request(request_item, remaining)
+        kind = (
+            FileBrowserCopyFailureKind.SOURCE_MISSING
+            if error == _COPY_SOURCE_MISSING_ERROR
+            else FileBrowserCopyFailureKind.OTHER
+        )
+        failed.append(
+            FileBrowserCopyFailureItem(
+                request=request_item,
+                error=error,
+                kind=kind,
+            )
+        )
+
+    if any(remaining.values()):
+        raise _invalid_copy_response()
+    if status_code == 200 and failed:
+        raise _invalid_copy_response()
+
+    return FileBrowserCopyResult(
+        status_code=status_code,
+        succeeded=tuple(succeeded),
+        failed=tuple(failed),
+    )
+
+
+def _parse_copy_request_item(raw_item: Any) -> FileBrowserCopyRequestItem:
+    if not isinstance(raw_item, dict):
+        raise _invalid_copy_response()
+    from_source = raw_item.get("fromSource")
+    from_path = raw_item.get("fromPath")
+    to_source = raw_item.get("toSource")
+    to_path = raw_item.get("toPath")
+    if (
+        not isinstance(from_source, str)
+        or not from_source
+        or not isinstance(from_path, str)
+        or not from_path
+        or not isinstance(to_source, str)
+        or not to_source
+        or not isinstance(to_path, str)
+        or not to_path
+    ):
+        raise _invalid_copy_response()
+    return FileBrowserCopyRequestItem(
+        from_source=from_source,
+        from_path=from_path,
+        to_source=to_source,
+        to_path=to_path,
+    )
+
+
+def _consume_copy_request(
+    item: FileBrowserCopyRequestItem,
+    remaining: Counter[tuple[str, str, str, str]],
+) -> None:
+    key = _copy_request_key(item)
+    if remaining[key] == 0:
+        raise _invalid_copy_response()
+    remaining[key] -= 1
+
+
+def _invalid_copy_response() -> FileBrowserPartialCopyError:
+    logger.warning("FileBrowser 目录复制响应与请求不匹配或格式错误")
+    return FileBrowserPartialCopyError("FileBrowser 目录复制响应不完整或格式错误")
 
 
 def _parse_resource(payload: Mapping[str, Any], requested_path: str) -> FileBrowserResource:

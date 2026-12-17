@@ -16,6 +16,11 @@ from infra.filebrowser.client import (
     FileBrowserTransportError,
 )
 from infra.filebrowser.types import (
+    FileBrowserCopyFailureItem,
+    FileBrowserCopyFailureKind,
+    FileBrowserCopyRequestItem,
+    FileBrowserCopyResult,
+    FileBrowserCopySuccessItem,
     FileBrowserItem,
     FileBrowserItems,
     FileBrowserResource,
@@ -34,6 +39,11 @@ __all__ = [
     "FileBrowserTransportError",
     "FileBrowserResponseError",
     "FileBrowserClient",
+    "FileBrowserCopyFailureKind",
+    "FileBrowserCopyRequestItem",
+    "FileBrowserCopySuccessItem",
+    "FileBrowserCopyFailureItem",
+    "FileBrowserCopyResult",
     "FileBrowserResource",
     "FileBrowserItem",
     "FileBrowserItems",
