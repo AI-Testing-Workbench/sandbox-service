@@ -53,19 +53,34 @@ def _record_token_retry(key: tuple[str, str]) -> None:
     )
 
 
-async def fill_missing_api_tokens() -> None:
+async def fill_missing_api_tokens(service_id: str | None = None) -> None:
     """Fetch tokens only for active, unstopped services with a RUNNING backend."""
     from application.container import get_opensandbox_client
 
     async with session_scope() as session:
+        repository = ContainerRepository(session)
+        if service_id is None:
+            rows = await repository.list_active()
+        else:
+            row = await repository.get_by_service_id(service_id)
+            rows = [row] if row is not None and row.deleted_at is None else []
         candidates = [
             (row.service_id, row.container_id)
-            for row in await ContainerRepository(session).list_active()
+            for row in rows
             if row.stop_at is None and not row.api_token
         ]
 
     candidate_keys = set(candidates)
-    for stale_key in _token_retry_states.keys() - candidate_keys:
+    stale_keys = (
+        _token_retry_states.keys() - candidate_keys
+        if service_id is None
+        else {
+            key
+            for key in _token_retry_states
+            if key[0] == service_id and key not in candidate_keys
+        }
+    )
+    for stale_key in stale_keys:
         _token_retry_states.pop(stale_key, None)
 
     updated = 0

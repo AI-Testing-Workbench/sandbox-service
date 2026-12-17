@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
+import weakref
 from datetime import datetime, timedelta
-from typing import Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
@@ -73,16 +75,117 @@ __all__ = [
 
 _TZ = ZoneInfo(Constants.TIMEZONE.value)
 _TASK_RUNNING_TIMEOUT_SECONDS = 15.0
+# Keep Scheduler side-effect fanout separate from create/status request limits.
+_SCHEDULER_WORKER_COUNT = 8
+_SCHEDULER_QUEUE_CAPACITY = _SCHEDULER_WORKER_COUNT * 2
+_scheduler_cycle_locks: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    asyncio.Lock,
+] = weakref.WeakKeyDictionary()
+_scheduler_cycle_locks_guard = threading.Lock()
+
+_WorkItem = TypeVar("_WorkItem")
+_WorkResult = TypeVar("_WorkResult")
 
 
 def _now() -> datetime:
     return datetime.now(_TZ)
 
 
+def _scheduler_cycle_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    with _scheduler_cycle_locks_guard:
+        lock = _scheduler_cycle_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            _scheduler_cycle_locks[loop] = lock
+    return lock
+
+
+async def _run_bounded(
+    items: list[_WorkItem],
+    operation: Callable[[_WorkItem], Awaitable[_WorkResult]],
+    *,
+    label: str,
+    on_error: Callable[[_WorkItem], _WorkResult],
+) -> list[_WorkResult]:
+    """Run independent work through a bounded queue and fixed worker pool."""
+    if not items:
+        return []
+
+    worker_count = min(_SCHEDULER_WORKER_COUNT, len(items))
+    queue: asyncio.Queue[tuple[int, _WorkItem] | None] = asyncio.Queue(
+        maxsize=_SCHEDULER_QUEUE_CAPACITY
+    )
+    results: dict[int, _WorkResult] = {}
+
+    async def worker() -> None:
+        while True:
+            queued_work = await queue.get()
+            try:
+                if queued_work is None:
+                    return
+                result_index, value = queued_work
+                # noinspection broad-exception
+                try:
+                    results[result_index] = await operation(value)
+                except asyncio.CancelledError:
+                    current_task = asyncio.current_task()
+                    if current_task is not None and current_task.cancelling():
+                        raise
+                    logger.warning("Scheduler %s 被取消: %s", label, value)
+                    results[result_index] = on_error(value)
+                except Exception:  # noqa: BLE001 One service must not stop other workers.
+                    logger.exception("Scheduler %s 失败: %s", label, value)
+                    results[result_index] = on_error(value)
+            finally:
+                queue.task_done()
+
+    workers = [asyncio.create_task(worker()) for _ in range(worker_count)]
+    try:
+        for index, work_item in enumerate(items):
+            await queue.put((index, work_item))
+        for _ in workers:
+            await queue.put(None)
+        await queue.join()
+        await asyncio.gather(*workers)
+    except BaseException:
+        for task in workers:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        raise
+    return [results[index] for index in range(len(items))]
+
+
+async def _container_rows_for_service(
+    service_id: Optional[str],
+    *,
+    active_only: bool,
+) -> list[Any]:
+    async with session_scope() as session:
+        repository = ContainerRepository(session)
+        if service_id is None:
+            return (
+                await repository.list_active()
+                if active_only
+                else await repository.list_all()
+            )
+        row = await repository.get_by_service_id(service_id)
+        if row is None or (active_only and row.deleted_at is not None):
+            return []
+        return [row]
+
+
+async def _cycle_service_ids() -> list[str]:
+    rows = await _container_rows_for_service(None, active_only=False)
+    return list(dict.fromkeys(row.service_id for row in rows))
+
+
 # ---------------------------------------------------------------------------
 # T7.2 业务过期检查（独立；可被管理 API 调用）
 # ---------------------------------------------------------------------------
-async def expire_containers() -> list[str]:
+async def expire_containers(service_id: Optional[str] = None) -> list[str]:
     """检查到期容器；OpenCode 活跃会话或运行任务均可触发续期。
 
     失败容器和续期次数耗尽的容器沿用现有删除流程。上游鉴权失败或不可用时执行业务删除；
@@ -92,10 +195,8 @@ async def expire_containers() -> list[str]:
     renewed: list[str] = []
 
     # 只收集候选 ID；每个候选在生命周期锁内用新事务重新读取。
-    async with session_scope() as session:
-        candidate_ids = [
-            row.container_id for row in await ContainerRepository(session).list_active()
-        ]
+    rows = await _container_rows_for_service(service_id, active_only=True)
+    candidate_ids = [row.container_id for row in rows]
 
     for container_id in candidate_ids:
         try:
@@ -228,15 +329,21 @@ async def _task_is_running(candidate: _container.RenewalCandidate) -> bool:
         return False
 
 
-async def delete_failed_containers() -> list[str]:
+async def delete_failed_containers(service_id: Optional[str] = None) -> list[str]:
     """Business-delete active Git-failed containers after fifteen minutes of age."""
     if not await get_delete_failed_container():
         return []
 
     async with session_scope() as session:
+        repository = ContainerRepository(session)
+        if service_id is None:
+            rows = await repository.list_active()
+        else:
+            row = await repository.get_by_service_id(service_id)
+            rows = [row] if row is not None and row.deleted_at is None else []
         candidates = [
             (row.container_id, row.service_id, row.created_at)
-            for row in await ContainerRepository(session).list_active()
+            for row in rows
             if isinstance(row.git_fin_status, str)
             and row.git_fin_status.startswith("failed_")
         ]
@@ -294,7 +401,7 @@ async def _retry_pending_remote_delete(
         await ContainerRepository(session).clear_stop_intent(container_id)
 
 
-async def purge_containers() -> list[str]:
+async def purge_containers(service_id: Optional[str] = None) -> list[str]:
     """业务删除期间重试远端 Delete，保留期到期后清理卷和数据库记录。
 
     - `retention_hours <= 0` 时远端仍删除，但数据库记录和卷不自动清理。
@@ -308,9 +415,15 @@ async def purge_containers() -> list[str]:
 
     # Only collect stable service/container identities; re-read under each service lock.
     async with session_scope() as session:
+        repository = ContainerRepository(session)
+        if service_id is None:
+            rows = await repository.list_all()
+        else:
+            row = await repository.get_by_service_id(service_id)
+            rows = [row] if row is not None else []
         candidates = [
             (row.service_id, row.container_id)
-            for row in await ContainerRepository(session).list_all()
+            for row in rows
             if row.deleted_at is not None
         ]
 
@@ -433,39 +546,40 @@ async def refresh_status_cache() -> None:
                 exc,
             )
 
-    failed_count = 0
-    published_count = 0
-    for row in rows:
-        cache_version = versions_before_refresh[row.container_id]
-        previous_runtime = previous_runtimes[row.container_id]
+    async def refresh_one(runtime_row: Any) -> tuple[int, int]:
+        cache_version = versions_before_refresh[runtime_row.container_id]
+        previous_runtime = previous_runtimes[runtime_row.container_id]
         # 首轮扫描后重新确认记录仍活跃，并与同服务生命周期操作串行化；否则旧快照
         # 可能在业务删除后继续访问远端，甚至把已删除记录重新写入状态缓存。
-        async with _container.lifecycle_guard(row.service_id):
-            async with session_scope() as session:
-                current = await ContainerRepository(session).get(row.container_id)
+        async with _container.lifecycle_guard(runtime_row.service_id):
+            async with session_scope() as runtime_session:
+                current = await ContainerRepository(runtime_session).get(
+                    runtime_row.container_id
+                )
             if (
                 current is None
-                or current.service_id != row.service_id
+                or current.service_id != runtime_row.service_id
                 or current.deleted_at is not None
             ):
-                continue
+                return 0, 0
             if (
                 current.stop_at is None
-                and runtime_cache.version(row.container_id) != cache_version
+                and runtime_cache.version(runtime_row.container_id) != cache_version
             ):
-                continue
+                return 0, 0
             current_git_fin_status = getattr(current, "git_fin_status", None)
             runtime: Optional[CachedRuntimeStatus]
             status_batch_failed = batch_statuses is None and current.stop_at is None
             endpoint_failed = False
+            row_published_count = 0
             endpoint_backoff_active = runtime_cache.retry_after(
-                row.container_id,
+                runtime_row.container_id,
                 "endpoint",
             ) > 0
 
             if current.stop_at is not None:
                 try:
-                    await _container.get_opensandbox_client().delete(row.container_id)
+                    await _container.get_opensandbox_client().delete(runtime_row.container_id)
                     runtime, missing, failed = (
                         CachedRuntimeStatus(
                             status=ContainerStatus.STOPPED,
@@ -485,12 +599,12 @@ async def refresh_status_cache() -> None:
                         False,
                         False,
                     )
-                except Exception as exc:  # noqa: BLE001
+                except Exception as row_exc:  # noqa: BLE001
                     logger.error(
                         "重试停止容器失败: %s: %s: %s",
-                        row.container_id,
-                        type(exc).__name__,
-                        exc,
+                        runtime_row.container_id,
+                        type(row_exc).__name__,
+                        row_exc,
                     )
                     runtime, missing, failed = (
                         previous_runtime
@@ -503,18 +617,18 @@ async def refresh_status_cache() -> None:
                     )
             elif batch_statuses is None:
                 runtime, missing, failed = previous_runtime, False, True
-                runtime_cache.record_failure(row.container_id, "status")
+                runtime_cache.record_failure(runtime_row.container_id, "status")
             else:
-                batch_status = batch_statuses.get(row.container_id)
+                batch_status = batch_statuses.get(runtime_row.container_id)
                 if batch_status is None:
                     # A paginated list can race with create/delete; absence is not an
                     # item-level NotFound signal, so retain the last known snapshot.
-                    continue
-                runtime_cache.record_success(row.container_id, "status")
+                    return 0, 0
+                runtime_cache.record_success(runtime_row.container_id, "status")
                 try:
                     runtime, missing, failed = await _fetch_runtime_status(
-                        row.service_id,
-                        row.container_id,
+                        runtime_row.service_id,
+                        runtime_row.container_id,
                         current.container_type,
                         previous_runtime=previous_runtime,
                         status_override=batch_status,
@@ -522,13 +636,13 @@ async def refresh_status_cache() -> None:
                         expected_version=cache_version,
                     )
                     endpoint_failed = failed
-                except Exception as exc:  # noqa: BLE001
+                except Exception as row_exc:  # noqa: BLE001
                     # 单个容器异常不得中断本轮刷新；保留已有快照并统计失败数。
                     logger.error(
                         "单容器状态刷新失败: %s: %s: %s",
-                        row.container_id,
-                        type(exc).__name__,
-                        exc,
+                        runtime_row.container_id,
+                        type(row_exc).__name__,
+                        row_exc,
                     )
                     runtime, missing, failed = (
                         previous_runtime
@@ -561,30 +675,42 @@ async def refresh_status_cache() -> None:
                     backend_state_available=runtime.backend_state_available,
                 )
                 if runtime_cache.publish_runtime(
-                    row.container_id,
+                    runtime_row.container_id,
                     updated_runtime,
                     cache_version,
                 ):
-                    published_count += 1
+                    row_published_count += 1
                     if endpoint_failed:
-                        runtime_cache.record_failure(row.container_id, "endpoint")
+                        runtime_cache.record_failure(runtime_row.container_id, "endpoint")
                     elif not endpoint_backoff_active:
-                        runtime_cache.record_success(row.container_id, "endpoint")
+                        runtime_cache.record_success(runtime_row.container_id, "endpoint")
             if current.stop_at is not None and not failed:
-                runtime_cache.record_success(row.container_id, "status")
+                runtime_cache.record_success(runtime_row.container_id, "status")
             elif batch_statuses is not None and not missing:
-                runtime_cache.record_success(row.container_id, "status")
-            if failed:
-                failed_count += 1
+                runtime_cache.record_success(runtime_row.container_id, "status")
         if missing:
             # noinspection broad-exception
             try:
-                await _container.mark_missing_container_business_deleted(row.container_id)
+                await _container.mark_missing_container_business_deleted(
+                    runtime_row.container_id
+                )
             except Exception:  # noqa: BLE001
-                logger.exception("远端容器不存在，标记业务删除失败: %s", row.container_id)
+                logger.exception(
+                    "远端容器不存在，标记业务删除失败: %s", runtime_row.container_id
+                )
             # Keep the record and volume for the normal retention lifecycle.
-            _discard_cached_status(row.container_id)
-            continue
+            _discard_cached_status(runtime_row.container_id)
+            return 0, int(failed)
+        return int(row_published_count), int(failed)
+
+    refresh_results = await _run_bounded(
+        rows,
+        refresh_one,
+        label="状态刷新",
+        on_error=lambda _: (0, 1),
+    )
+    published_count = sum(result[0] for result in refresh_results)
+    failed_count = sum(result[1] for result in refresh_results)
     # Snapshot cache versions before reading active IDs. If a lifecycle action
     # changes a cache after this point, the stale-ID sweep must leave it alone.
     versions_before_prune = runtime_cache.version_snapshot()
@@ -897,24 +1023,76 @@ async def run_cycle() -> list[str]:
 
 
 async def _run_cycle() -> list[str]:
-    done: list[str] = []
-    steps: tuple[Callable[[], Awaitable[object]], ...] = (
-        fill_missing_api_tokens,
-        expire_containers,
-        delete_failed_containers,
-        purge_containers,
-        refresh_status_cache,
-    )
-    for step in steps:
+    async with _scheduler_cycle_lock():
         # noinspection broad-exception
         try:
-            result = await step()
+            service_ids = await _cycle_service_ids()
         except Exception:  # noqa: BLE001
-            logger.exception("Scheduler 步骤失败: %s", step.__name__)
-            continue
-        if isinstance(result, list):
-            done.extend(item for item in result if isinstance(item, str))
-    return done
+            logger.exception("Scheduler 候选扫描失败")
+            service_ids = []
+
+        async def process_service(
+            service_id: str,
+        ) -> tuple[list[str], list[str], list[str]]:
+            async def run_step(
+                name: str,
+                operation: Callable[[], Awaitable[object]],
+            ) -> object:
+                # noinspection broad-exception
+                try:
+                    return await operation()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 Keep failures isolated to this service.
+                    logger.exception("Scheduler 服务步骤失败: %s [%s]", name, service_id)
+                    return None
+
+            await run_step(
+                "Token 补齐",
+                lambda: fill_missing_api_tokens(service_id),
+            )
+            expired = await run_step(
+                "到期检查",
+                lambda: expire_containers(service_id),
+            )
+            failed = await run_step(
+                "失败容器检查",
+                lambda: delete_failed_containers(service_id),
+            )
+            purged = await run_step(
+                "保留期清理",
+                lambda: purge_containers(service_id),
+            )
+            return (
+                expired if isinstance(expired, list) else [],
+                failed if isinstance(failed, list) else [],
+                purged if isinstance(purged, list) else [],
+            )
+
+        results = await _run_bounded(
+            service_ids,
+            process_service,
+            label="服务生命周期",
+            on_error=lambda _: ([], [], []),
+        )
+
+        # Preserve the public result's phase ordering regardless of worker completion order.
+        done = [
+            container_id
+            for phase in range(3)
+            for result in results
+            for container_id in result[phase]
+            if isinstance(container_id, str)
+        ]
+        # noinspection broad-exception
+        try:
+            # The global barrier preserves cleanup-before-status-refresh semantics.
+            await refresh_status_cache()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            logger.exception("Scheduler 步骤失败: refresh_status_cache")
+        return done
 
 
 # ---------------------------------------------------------------------------
