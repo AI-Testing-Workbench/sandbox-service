@@ -636,7 +636,7 @@ def _parse_copy_response(
 
     for raw_item in failed_payload:
         request_item = _parse_copy_request_item(raw_item)
-        error = raw_item.get("error")
+        error = raw_item.get("message")
         if not isinstance(error, str):
             raise _invalid_copy_response()
         _consume_copy_request(request_item, remaining)
