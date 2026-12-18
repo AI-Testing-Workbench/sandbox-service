@@ -338,7 +338,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="TestAgent Cloud 云端沙箱",
-        version="1.4.1",
+        version="1.4.2",
         lifespan=lifespan,
     )
     app.state.readiness = _ReadinessState()
