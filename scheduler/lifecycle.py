@@ -684,17 +684,50 @@ async def refresh_status_cache(*, startup: bool = False) -> StatusRefreshReport:
             else:
                 batch_status = batch_statuses.get(runtime_row.container_id)
                 if batch_status is None:
-                    # A paginated list can race with create/delete; absence is not an
-                    # item-level NotFound signal; startup records unknown and retries later.
-                    runtime = (
-                        _unknown_runtime_snapshot(current_git_fin_status, previous_runtime)
-                        if startup
-                        else previous_runtime
-                    )
-                    missing, failed = False, True
-                    status_batch_failed = True
-                    operation_failed = True
-                    runtime_cache.record_failure(runtime_row.container_id, "status")
+                    try:
+                        if batch_status_sampled_at is None:
+                            raise RuntimeError("批量状态采样时间不可用")
+                        batch_status, item_sampled_at = await _container.get_status_for_list_omission(
+                            runtime_row.container_id,
+                            batch_status_sampled_at,
+                            cache_version,
+                        )
+                    except SandboxNotFoundError:
+                        runtime, missing, failed = None, True, False
+                    except Exception as row_exc:  # noqa: BLE001
+                        logger.warning(
+                            "批量状态缺项补查失败: %s: %s",
+                            runtime_row.container_id,
+                            row_exc,
+                        )
+                        runtime = (
+                            _unknown_runtime_snapshot(current_git_fin_status, previous_runtime)
+                            if startup
+                            else previous_runtime
+                        )
+                        missing, failed = False, True
+                        status_batch_failed = True
+                        operation_failed = True
+                        runtime_cache.record_failure(runtime_row.container_id, "status")
+                    else:
+                        try:
+                            runtime, missing, failed, failed_endpoint_fields = await _fetch_runtime_status(
+                                runtime_row.service_id,
+                                runtime_row.container_id,
+                                current.container_type,
+                                previous_runtime=previous_runtime,
+                                status_override=batch_status,
+                                status_sampled_at=item_sampled_at,
+                                expected_version=cache_version,
+                                clear_failed_endpoints=startup,
+                            )
+                            endpoint_failed = failed
+                            status_success = True
+                        except Exception as row_exc:  # noqa: BLE001
+                            logger.error("单容器状态刷新失败: %s: %s", runtime_row.container_id, row_exc)
+                            runtime = previous_runtime or _unknown_runtime_snapshot(current_git_fin_status, None)
+                            missing, failed = False, True
+                            operation_failed = True
                 else:
                     runtime_cache.record_success(runtime_row.container_id, "status")
                     try:
@@ -770,14 +803,16 @@ async def refresh_status_cache(*, startup: bool = False) -> StatusRefreshReport:
             # noinspection broad-exception
             try:
                 await _container.mark_missing_container_business_deleted(
-                    runtime_row.container_id
+                    runtime_row.container_id,
+                    expected_version=cache_version,
+                    expected_service_id=runtime_row.service_id,
                 )
             except Exception:  # noqa: BLE001
                 logger.exception(
                     "远端容器不存在，标记业务删除失败: %s", runtime_row.container_id
                 )
-            # Keep the record and volume for the normal retention lifecycle.
-            _discard_cached_status(runtime_row.container_id)
+            # The helper invalidates the cache only after a successful, guarded
+            # business deletion. A stale result must not discard a newer state.
             return _RefreshOutcome(completed=1, successful=1)
 
         metrics_failed = runtime_cache.retry_after(runtime_row.container_id, "metrics") > 0

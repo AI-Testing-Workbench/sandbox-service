@@ -61,6 +61,9 @@ class RuntimeCache:
             str,
             tuple[float, dict[str, SandboxStatus], int],
         ] = {}
+        self._status_list_fallbacks: dict[
+            tuple[str, int, str, int], tuple[SandboxStatus, float]
+        ] = {}
         self._generation = 0
         self._semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
         self._status_semaphore: Optional[asyncio.Semaphore] = None
@@ -113,16 +116,50 @@ class RuntimeCache:
         scope: str,
         statuses: dict[str, SandboxStatus],
         expected_generation: int,
+        sampled_at: float,
     ) -> bool:
         with self._lock:
             if self._generation != expected_generation:
                 return False
             self._status_lists[scope] = (
-                time.monotonic(),
+                sampled_at,
                 dict(statuses),
                 expected_generation,
             )
+            self._status_list_fallbacks = {
+                key: value
+                for key, value in self._status_list_fallbacks.items()
+                if key[0] != scope
+            }
             return True
+
+    def get_status_list_fallback(
+        self,
+        scope: str,
+        sampled_at: float,
+        container_id: str,
+        expected_version: int,
+    ) -> Optional[tuple[SandboxStatus, float]]:
+        with self._lock:
+            return self._status_list_fallbacks.get(
+                (scope, int(sampled_at * 1_000_000), container_id, expected_version)
+            )
+
+    def store_status_list_fallback(
+        self,
+        scope: str,
+        sampled_at: float,
+        container_id: str,
+        expected_version: int,
+        status: SandboxStatus,
+        status_sampled_at: float,
+    ) -> None:
+        with self._lock:
+            if self._versions.get(container_id, 0) != expected_version:
+                return
+            self._status_list_fallbacks[
+                (scope, int(sampled_at * 1_000_000), container_id, expected_version)
+            ] = (status, status_sampled_at)
 
     def publish_runtime(
         self,
@@ -473,6 +510,7 @@ class RuntimeCache:
     def _invalidate_status_lists_locked(self) -> None:
         self._generation += 1
         self._status_lists.clear()
+        self._status_list_fallbacks.clear()
 
 
 runtime_cache = RuntimeCache()

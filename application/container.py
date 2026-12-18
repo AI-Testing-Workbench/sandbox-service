@@ -555,12 +555,57 @@ async def list_runtime_statuses() -> tuple[dict[str, SandboxStatus], float]:
             raise
         sampled_at = time.monotonic()
         runtime_cache.record_success("", "status-list")
-        runtime_cache.store_status_list(scope, statuses, generation)
+        runtime_cache.store_status_list(scope, statuses, generation, sampled_at)
         return statuses, sampled_at
 
     return await runtime_cache.run_singleflight(
         (scope, "", "status-list", generation),
         fetch,
+    )
+
+
+async def get_status_for_list_omission(
+    container_id: str, batch_sampled_at: float, expected_version: int
+) -> tuple[SandboxStatus, float]:
+    """Confirm an omitted item with one bounded, batch-scoped status refresh."""
+    scope = str(settings.deployment_env)
+    if runtime_cache.version(container_id) != expected_version:
+        raise ExternalDependencyError("容器生命周期已变更，请重试")
+    cached = runtime_cache.get_status_list_fallback(
+        scope, batch_sampled_at, container_id, expected_version
+    )
+    if cached is not None:
+        return cached
+    if runtime_cache.retry_after(container_id, "status-omission") > 0:
+        raise ExternalDependencyError("运行状态暂不可用，请稍后重试")
+    generation = int(batch_sampled_at * 1_000_000)
+
+    async def fetch() -> tuple[SandboxStatus, float]:
+        if runtime_cache.retry_after(container_id, "status-omission") > 0:
+            raise ExternalDependencyError("运行状态暂不可用，请稍后重试")
+        try:
+            async with runtime_cache.status_refresh_semaphore():
+                snapshot = await get_opensandbox_client().get_runtime_snapshot(
+                    container_id, (), include_endpoints=False
+                )
+                status = snapshot.status
+        except SandboxNotFoundError:
+            raise
+        except Exception:
+            if runtime_cache.version(container_id) == expected_version:
+                runtime_cache.record_failure(container_id, "status-omission")
+            raise
+        sampled_at = time.monotonic()
+        if runtime_cache.version(container_id) != expected_version:
+            raise ExternalDependencyError("容器生命周期已变更，请重试")
+        runtime_cache.record_success(container_id, "status-omission")
+        runtime_cache.store_status_list_fallback(
+            scope, batch_sampled_at, container_id, expected_version, status, sampled_at
+        )
+        return status, sampled_at
+
+    return await runtime_cache.run_singleflight(
+        (scope, container_id, f"status-omission:{generation}", expected_version), fetch
     )
 
 
@@ -599,18 +644,34 @@ async def lifecycle_guard(service_id: str) -> AsyncIterator[None]:
         yield
 
 
-async def mark_missing_container_business_deleted(container_id: str) -> bool:
+async def mark_missing_container_business_deleted(
+    container_id: str,
+    *,
+    expected_version: Optional[int] = None,
+    expected_service_id: Optional[str] = None,
+) -> bool:
     """将意外缺失的活跃远端容器标记为业务删除并保留记录和卷。"""
     async with session_scope() as session:
         candidate = await ContainerRepository(session).get(container_id)
     if candidate is None:
         return False
     service_id = candidate.service_id
+    if expected_service_id is not None and service_id != expected_service_id:
+        return False
     async with lifecycle_guard(service_id):
+        if expected_version is not None and runtime_cache.version(container_id) != expected_version:
+            return False
         async with session_scope() as session:
             repo = ContainerRepository(session)
             row = await repo.get(container_id)
-            if row is None or row.deleted_at is not None or row.stop_at is not None:
+            if (
+                row is None
+                or row.service_id != service_id
+                or row.deleted_at is not None
+                or row.stop_at is not None
+                or (expected_service_id is not None and row.service_id != expected_service_id)
+                or (expected_version is not None and runtime_cache.version(container_id) != expected_version)
+            ):
                 return False
             await repo.business_delete(container_id, _now_iso())
             # The missing backend already satisfies the persisted delete intent.
@@ -2099,6 +2160,26 @@ async def _refresh_runtime_entry(
             )
             _raise_backend_service_error("获取容器状态", exc)
         status_override = statuses.get(container_id)
+        if status_override is None:
+            try:
+                status_override, status_sampled_at = await get_status_for_list_omission(
+                    container_id, status_sampled_at, expected_version
+                )
+            except SandboxNotFoundError as exc:
+                marked_deleted = await mark_missing_container_business_deleted(
+                    container_id,
+                    expected_version=expected_version,
+                    expected_service_id=row.service_id,
+                )
+                if not marked_deleted and runtime_cache.version(container_id) != expected_version:
+                    raise ExternalDependencyError("容器生命周期已变更，请重试") from exc
+                raise ContainerNotFoundError("云端沙箱后端不存在") from exc
+            except Exception as exc:  # noqa: BLE001
+                if previous is None:
+                    _raise_backend_service_error("获取容器状态", exc)
+                status_due = False
+                endpoints_due = False
+                status_sampled_at = previous.status_sampled_at
         if status_override is None and previous is not None:
             # A paginated list omission is not an item-level NotFound signal.
             status_due = False
@@ -2126,7 +2207,11 @@ async def _refresh_runtime_entry(
             expected_version=expected_version,
         )
     except SandboxNotFoundError as exc:
-        await mark_missing_container_business_deleted(container_id)
+        await mark_missing_container_business_deleted(
+            container_id,
+            expected_version=expected_version,
+            expected_service_id=row.service_id,
+        )
         current_record = await _get_service_record_snapshot(row.service_id)
         if current_record is not None and current_record.stop_at is not None:
             return runtime_cache.get_runtime(container_id) or CachedRuntimeStatus(
@@ -2151,7 +2236,11 @@ async def _refresh_runtime_entry(
     ssh_port = Constants.CONTAINER_SSH_PORT.value
     endpoint_error = snapshot.endpoint_errors.get(ssh_port)
     if isinstance(endpoint_error, SandboxNotFoundError):
-        await mark_missing_container_business_deleted(container_id)
+        await mark_missing_container_business_deleted(
+            container_id,
+            expected_version=expected_version,
+            expected_service_id=row.service_id,
+        )
         raise ContainerNotFoundError("云端沙箱后端不存在") from endpoint_error
     if endpoint_error is not None:
         delay = runtime_cache.record_failure(container_id, "endpoint")
@@ -2176,7 +2265,11 @@ async def _refresh_runtime_entry(
         api_port = Constants.CONTAINER_TSCODE_API_PORT.value
         api_error = snapshot.endpoint_errors.get(api_port)
         if isinstance(api_error, SandboxNotFoundError):
-            await mark_missing_container_business_deleted(container_id)
+            await mark_missing_container_business_deleted(
+                container_id,
+                expected_version=expected_version,
+                expected_service_id=row.service_id,
+            )
             raise ContainerNotFoundError("云端沙箱后端不存在") from api_error
         api_endpoint = snapshot.endpoints.get(api_port)
         if api_error is None:
