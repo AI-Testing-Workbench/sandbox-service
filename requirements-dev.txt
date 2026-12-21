@@ -1,5 +1,4 @@
 -r requirements.txt
 
-mypy==2.3.1
-types-docker==7.2.0.20260819
-types-requests==2.33.0.20260712
+mypy==2.5.0
+types-docker==7.2.0.20261219
