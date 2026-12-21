@@ -1011,6 +1011,28 @@ def _validate_expiration_hours(expiration_hours: int) -> None:
         )
 
 
+def _creation_expiration_hours(created_at: str, expiration_hours: int) -> int:
+    """Add weekend grace to a new container's expiry when it remains within the cap."""
+    if expiration_hours <= 0:
+        return expiration_hours
+
+    created = datetime.fromisoformat(created_at)
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=_TZ)
+    else:
+        created = created.astimezone(_TZ)
+    expires = created + timedelta(hours=expiration_hours)
+    if expires.weekday() == 5:
+        grace_hours = 48
+    elif expires.weekday() == 6:
+        grace_hours = 24
+    else:
+        return expiration_hours
+    if expiration_hours + grace_hours > MAX_CONTAINER_EXPIRATION_HOURS:
+        return expiration_hours
+    return expiration_hours + grace_hours
+
+
 # ---------------------------------------------------------------------------
 # 容器创建（T6.1 + T6.2）
 # ---------------------------------------------------------------------------
@@ -1200,7 +1222,11 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
                 get_git_session_store().discard_session(service_id)
             _raise_backend_service_error("创建容器", exc)
 
-        container_id, created_at = await _create_and_register_container(
+        (
+            container_id,
+            created_at,
+            expiration_hours,
+        ) = await _create_and_register_container(
             client=opensandbox_client,
             image=image,
             name=container_name,
@@ -1614,7 +1640,7 @@ async def _create_and_register_container(
     prepared_volume_directories: Optional[PreparedVolumeDirectories],
     volume_client: Optional[FileBrowserClient],
     quota_reservation: _CreationQuotaReservation,
-) -> tuple[str, str]:
+) -> tuple[str, str, int]:
     """Create and durably register one new backend before leaving orphan protection."""
     async with _create_orphan_gate.creation():
         try:
@@ -1670,6 +1696,7 @@ async def _create_and_register_container(
             raise ExternalDependencyError("绑定 Git 初始化会话失败") from exc
 
         created_at = _now_iso()
+        expiration_hours = _creation_expiration_hours(created_at, expiration_hours)
         row = ContainerRow(
             container_id=container_id,
             service_id=service_id,
@@ -1714,7 +1741,7 @@ async def _create_and_register_container(
                 await _remove_failed_create_record(container_id, quota_reservation)
             raise ExternalDependencyError("保存云端沙箱记录失败") from exc
         runtime_cache.discard(container_id)
-        return container_id, created_at
+        return container_id, created_at, expiration_hours
 
 
 async def _cleanup_failed_remote_create(container_name: str) -> None:
