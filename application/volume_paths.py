@@ -34,6 +34,8 @@ FILEBROWSER_MOUNT_PATHS: dict[str, MountResourceType] = {
     "/run/tscode-schedule": "directory",
     "/etc/cron.d": "directory",
     # "/var/log/syslog": "file",
+    # TSCode 用户自定义安装的插件
+    "/root/.tscode-server/extensions": "directory",
 }
 
 
