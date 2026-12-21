@@ -243,6 +243,7 @@ cython_debug/
 .kilo/
 work/
 
+registry/
 tests/
 
 data/

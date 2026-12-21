@@ -14,7 +14,7 @@ import binascii
 import os
 import secrets
 from pathlib import Path
-from typing import Optional
+from typing import Optional, cast
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -121,7 +121,7 @@ class GitCredentialCipher:
 
 def get_git_credentials_key_path() -> Path:
     """返回密钥路径，默认与 SQLite 数据库位于同一 `data` 目录。"""
-    db_path_value = Constants.DB_PATH.value
+    db_path_value = cast(str, Constants.DB_PATH.value)
     if db_path_value == ":memory:":
         return Path(Constants.APP_ROOT_PATH.value) / "data" / "git_credentials.key"
     db_path = Path(db_path_value)
