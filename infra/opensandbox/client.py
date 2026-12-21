@@ -3,7 +3,7 @@ OpenSandbox 集成层（v4 §8）。
 
 - 使用 OpenSandbox 官方 Python 包（异步 `Sandbox` / `SandboxManager`）作为客户端，封装于本模块；
   业务层与接口层不直接依赖原始包细节（v4 §8.1）。
-- 容器日志通过 OpenSandbox 管理面 diagnostics plain-text API 读取，固定请求最后 10000 行。
+- 容器日志通过 OpenSandbox 管理面 Diagnostics API 读取，日志范围由服务端决定。
 - 容器资源指标属于可选附加信息，获取失败时返回空值，不影响容器状态查询。
 - 连接地址与可选 API Key 来自环境变量（v4 §5.1 `TA_SS_OPENSANDBOX_*`）；未设置 Key 不发送（v4 §8.4）。
 - 除资源指标的可选降级外，调用失败或不可达时 MUST 将底层详细错误写日志，对外只抛合理摘要（v4 §8.4）。
@@ -17,7 +17,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, TypeVar
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 from httpx import AsyncClient as HttpxAsyncClient
@@ -67,7 +67,6 @@ __all__ = [
 
 #: 默认资源限额（服务端创建沙箱必需 `resourceLimits` 字段）
 _DEFAULT_RESOURCE_LIMITS: dict[str, str] = {"cpu": "1", "memory": "1Gi"}
-_LOG_TAIL = 10000
 _SANDBOX_LIST_PAGE_SIZE = 100
 _METRICS_TIMEOUT_SECONDS = 2.0
 _TIMEZONE = ZoneInfo(Constants.TIMEZONE.value)
@@ -445,24 +444,13 @@ class OpenSandboxClient:
         return _metrics_from_raw(raw, container_id)
 
     async def get_logs(self, container_id: str) -> str:
-        """获取容器日志；固定请求 OpenSandbox 最后 10000 行。"""
-        path = f"/sandboxes/{quote(str(container_id), safe='')}/diagnostics/logs"
-        headers = {
-            "User-Agent": self._config.user_agent,
-            **self._config.headers,
-            "Accept": "text/plain",
-        }
-        api_key = self._config.get_api_key()
-        if api_key:
-            headers["OPEN-SANDBOX-API-KEY"] = api_key
-
+        """获取 OpenSandbox 管理面提供的容器日志正文。"""
         try:
-            async with HttpxAsyncClient(
-                base_url=self._config.get_base_url(),
-                headers=headers,
-                timeout=self._config.request_timeout.total_seconds(),
-            ) as client:
-                response = await client.get(path, params={"tail": _LOG_TAIL})
+            manager = await SandboxManager.create(connection_config=self._config)
+            async with manager:
+                result = await manager.get_diagnostic_logs(container_id, scope="container")
+            if result.delivery != "inline" or result.content is None:
+                raise ValueError("OpenSandbox did not return inline log content")
         except Exception as exc:  # noqa: BLE001
             logger.error(
                 "OpenSandbox 获取容器日志请求失败: %s: %s: %s",
@@ -470,20 +458,11 @@ class OpenSandboxClient:
                 type(exc).__name__,
                 exc,
             )
+            if getattr(exc, "status_code", None) == 404:
+                raise SandboxNotFoundError("获取容器日志失败") from exc
             raise OpenSandboxError("获取容器日志失败") from exc
 
-        if response.status_code == 404:
-            logger.error("OpenSandbox 获取容器日志失败: %s: HTTP 404", container_id)
-            raise SandboxNotFoundError("获取容器日志失败")
-        if response.status_code != 200:
-            logger.error(
-                "OpenSandbox 获取容器日志失败: %s: HTTP %s",
-                container_id,
-                response.status_code,
-            )
-            raise OpenSandboxError("获取容器日志失败")
-        # 日志接口偶尔不带可靠的 charset；统一按 UTF-8 解码，保证上层拿到文本。
-        return normalize_log_text(response.content.decode("utf-8", errors="replace"))
+        return normalize_log_text(result.content)
 
     async def _get_metrics_raw(self, container_id: str) -> object:
         """通过直连 execd 端点获取 metrics；仅修正服务容器不可达的 loopback 主机。"""
