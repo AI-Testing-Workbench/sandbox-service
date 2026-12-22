@@ -899,6 +899,7 @@ class RenewalCandidate:
     created_at: str
     expiration_hours: int
     renew_count: int
+    user_id: str = ""
     gitee_url: str = ""
     gitee_user: str = ""
     gitee_repository: str = ""
@@ -1014,10 +1015,10 @@ def _validate_expiration_hours(expiration_hours: int) -> None:
         )
 
 
-def _creation_expiration_hours(created_at: str, expiration_hours: int) -> int:
-    """Add weekend grace to a new container's expiry when it remains within the cap."""
+def _creation_expiration_hours(created_at: str, expiration_hours: int) -> tuple[int, bool]:
+    """返回最终有效时长及是否已执行周末顺延。"""
     if expiration_hours <= 0:
-        return expiration_hours
+        return expiration_hours, False
 
     created = datetime.fromisoformat(created_at)
     if created.tzinfo is None:
@@ -1030,10 +1031,10 @@ def _creation_expiration_hours(created_at: str, expiration_hours: int) -> int:
     elif expires.weekday() == 6:
         grace_hours = 24
     else:
-        return expiration_hours
+        return expiration_hours, False
     if expiration_hours + grace_hours > MAX_CONTAINER_EXPIRATION_HOURS:
-        return expiration_hours
-    return expiration_hours + grace_hours
+        return expiration_hours, False
+    return expiration_hours + grace_hours, True
 
 
 # ---------------------------------------------------------------------------
@@ -1229,6 +1230,7 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
             container_id,
             created_at,
             expiration_hours,
+            weekend_extended,
         ) = await _create_and_register_container(
             client=opensandbox_client,
             image=image,
@@ -1336,6 +1338,16 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
                     service_id,
                     type(exc).__name__,
                 )
+
+        if weekend_extended:
+            from infra.zh_robot import notify
+
+            notify(
+                params.user_id,
+                "沙箱续期通知",
+                "当前沙箱将在周末期间过期，已被自动延期至周一",
+                style=1,
+            )
 
         return CreatedContainer(
             container_id=container_id,
@@ -1643,7 +1655,7 @@ async def _create_and_register_container(
     prepared_volume_directories: Optional[PreparedVolumeDirectories],
     volume_client: Optional[FileBrowserClient],
     quota_reservation: _CreationQuotaReservation,
-) -> tuple[str, str, int]:
+) -> tuple[str, str, int, bool]:
     """Create and durably register one new backend before leaving orphan protection."""
     async with _create_orphan_gate.creation():
         try:
@@ -1699,7 +1711,7 @@ async def _create_and_register_container(
             raise ExternalDependencyError("绑定 Git 初始化会话失败") from exc
 
         created_at = _now_iso()
-        expiration_hours = _creation_expiration_hours(created_at, expiration_hours)
+        expiration_hours, weekend_extended = _creation_expiration_hours(created_at, expiration_hours)
         row = ContainerRow(
             container_id=container_id,
             service_id=service_id,
@@ -1744,7 +1756,7 @@ async def _create_and_register_container(
                 await _remove_failed_create_record(container_id, quota_reservation)
             raise ExternalDependencyError("保存云端沙箱记录失败") from exc
         runtime_cache.discard(container_id)
-        return container_id, created_at, expiration_hours
+        return container_id, created_at, expiration_hours, weekend_extended
 
 
 async def _cleanup_failed_remote_create(container_name: str) -> None:
@@ -2597,6 +2609,7 @@ async def get_expired_renewal_candidate(
                 created_at=row.created_at,
                 expiration_hours=row.expiration_hours,
                 renew_count=row.renew_count,
+                user_id=row.user_id,
                 gitee_url=row.gitee_url or "",
                 gitee_user=row.gitee_user or "",
                 gitee_repository=row.gitee_repository or "",
@@ -2640,7 +2653,7 @@ async def auto_renew_expired_container(candidate: RenewalCandidate) -> bool:
                         candidate.container_id,
                     )
                     return False
-                return await repo.renew_expiration_if_unchanged(
+                renewed = await repo.renew_expiration_if_unchanged(
                     service_id=row.service_id,
                     container_id=row.container_id,
                     created_at=row.created_at,
@@ -2649,6 +2662,12 @@ async def auto_renew_expired_container(candidate: RenewalCandidate) -> bool:
                     git_fin_status=row.git_fin_status,
                     renew_time=renew_time,
                 )
+                renewed_container_id = row.container_id
+        if renewed:
+            from scheduler.lifecycle import reset_expiry_warning_cache
+
+            reset_expiry_warning_cache(renewed_container_id)
+        return renewed
 
 
 async def business_delete_failed_container(
@@ -3015,8 +3034,21 @@ async def set_expiration(service_id: str, expiration_hours: int) -> ExpirationVi
             repo = ContainerRepository(session)
             row = await _require_service_record(repo, service_id)
             container_id = row.container_id
+            old_expiration_hours = row.expiration_hours
             await repo.update_expiration(container_id, expiration_hours)
             expiration = add_hours_to_iso(row.created_at, expiration_hours)
+        from scheduler.lifecycle import reset_expiry_warning_cache
+
+        reset_expiry_warning_cache(container_id)
+        if 0 < old_expiration_hours < expiration_hours:
+            from infra.zh_robot import notify
+
+            notify(
+                row.user_id,
+                "沙箱续期通知",
+                f"沙箱服务已被续期 {expiration_hours - old_expiration_hours} 小时",
+                style=1,
+            )
     return ExpirationView(
         container_id=container_id,
         service_id=service_id,

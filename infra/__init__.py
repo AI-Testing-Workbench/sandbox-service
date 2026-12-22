@@ -16,4 +16,5 @@ __all__ = [
     "registry",
     "opensandbox",
     "filebrowser",
+    "zh_robot",
 ]

@@ -46,6 +46,7 @@ from domain.models import (
     resolve_container_status,
 )
 from infra.db import session_scope
+from infra.zh_robot.client import notify as notify_robot
 from infra.opensandbox.client import (
     OpenSandboxError,
     SandboxNotFoundError,
@@ -58,6 +59,8 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "expire_containers",
+    "scan_expiry_warnings",
+    "reset_expiry_warning_cache",
     "delete_failed_containers",
     "purge_containers",
     "refresh_status_cache",
@@ -84,6 +87,28 @@ _scheduler_cycle_locks: weakref.WeakKeyDictionary[
     asyncio.Lock,
 ] = weakref.WeakKeyDictionary()
 _scheduler_cycle_locks_guard = threading.Lock()
+_expiry_warning_lock = threading.Lock()
+
+
+@dataclass
+class _ExpiryWarningState:
+    created_at: str
+    expiration_hours: int
+    warned_one_hour: bool = False
+    warned_thirty_minutes: bool = False
+
+
+_expiry_warning_cache: dict[str, _ExpiryWarningState] = {}
+
+
+@dataclass(frozen=True)
+class _ExpiryWarningCandidate:
+    service_id: str
+    container_id: str
+    created_at: str
+    expiration_hours: int
+    deleted_at: Optional[str]
+
 
 _WorkItem = TypeVar("_WorkItem")
 _WorkResult = TypeVar("_WorkResult")
@@ -115,6 +140,107 @@ class StatusRefreshReport:
 
 def _now() -> datetime:
     return datetime.now(_TZ)
+
+
+def reset_expiry_warning_cache(container_id: str) -> None:
+    """在生命周期更新后清除两个预警阈值的标记。"""
+    with _expiry_warning_lock:
+        _expiry_warning_cache.pop(container_id, None)
+
+
+def _expiry_warning_due(row: Any, now: datetime) -> bool:
+    """使用快照初筛；实际通知前仍须在生命周期锁内复核。"""
+    if row.deleted_at is not None:
+        return False
+    try:
+        hours = int(row.expiration_hours)
+        if hours <= 0:
+            return False
+        created_at = datetime.fromisoformat(row.created_at)
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=_TZ)
+        remaining = created_at + timedelta(hours=hours) - now
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("容器有效期字段非法，跳过到期预警: %s", row.container_id)
+        return False
+    if remaining > timedelta(hours=1):
+        return False
+    with _expiry_warning_lock:
+        state = _expiry_warning_cache.get(row.container_id)
+        if state is None or state.created_at != row.created_at or state.expiration_hours != hours:
+            return True
+        if remaining <= timedelta(minutes=30):
+            return not state.warned_thirty_minutes
+        return not (state.warned_one_hour or state.warned_thirty_minutes)
+
+
+async def scan_expiry_warnings(
+    service_id: Optional[str] = None,
+    *,
+    _candidates: Optional[list[_ExpiryWarningCandidate]] = None,
+) -> list[str]:
+    """为活跃容器按有效期分别安排一次 1 小时和 30 分钟预警。"""
+    rows = (
+        await _container_rows_for_service(service_id, active_only=True)
+        if _candidates is None else _candidates
+    )
+    scheduled: list[str] = []
+    for row in rows:
+        if not _expiry_warning_due(row, _now()):
+            continue
+        async with _container.lifecycle_guard(row.service_id):
+            async with session_scope() as session:
+                current = await ContainerRepository(session).get(row.container_id)
+                if (
+                    current is None
+                    or current.service_id != row.service_id
+                    or current.deleted_at is not None
+                ):
+                    reset_expiry_warning_cache(row.container_id)
+                    continue
+                try:
+                    expiration_hours = int(current.expiration_hours)
+                    created_at = datetime.fromisoformat(current.created_at)
+                    if created_at.tzinfo is None:
+                        created_at = created_at.replace(tzinfo=_TZ)
+                except (TypeError, ValueError, OverflowError):
+                    logger.exception("容器有效期字段非法，跳过到期预警: %s", row.container_id)
+                    continue
+                if expiration_hours <= 0:
+                    reset_expiry_warning_cache(row.container_id)
+                    continue
+                try:
+                    remaining = created_at + timedelta(hours=expiration_hours) - _now()
+                except OverflowError:
+                    logger.warning("容器有效期字段非法，跳过到期预警: %s", row.container_id)
+                    continue
+                if remaining > timedelta(hours=1):
+                    continue
+
+                with _expiry_warning_lock:
+                    state = _expiry_warning_cache.get(row.container_id)
+                    if (
+                        state is None
+                        or state.created_at != current.created_at
+                        or state.expiration_hours != expiration_hours
+                    ):
+                        state = _ExpiryWarningState(current.created_at, expiration_hours)
+                        _expiry_warning_cache[row.container_id] = state
+                    if remaining <= timedelta(minutes=30):
+                        if state.warned_thirty_minutes:
+                            continue
+                        message = "沙箱服务的剩余时间不足 30 分钟，请及时保存产物！"
+                    else:
+                        if state.warned_one_hour or state.warned_thirty_minutes:
+                            continue
+                        message = "沙箱服务的剩余时间不足 1 小时，请及时保存产物！"
+                    if not notify_robot(current.user_id, "沙箱续期通知", message, style=2):
+                        continue
+                    state.warned_one_hour = True
+                    if remaining <= timedelta(minutes=30):
+                        state.warned_thirty_minutes = True
+                scheduled.append(current.container_id)
+    return scheduled
 
 
 def _scheduler_cycle_lock() -> asyncio.Lock:
@@ -202,9 +328,18 @@ async def _container_rows_for_service(
         return [row]
 
 
-async def _cycle_service_ids() -> list[str]:
+async def _cycle_candidates() -> dict[str, _ExpiryWarningCandidate]:
     rows = await _container_rows_for_service(None, active_only=False)
-    return list(dict.fromkeys(row.service_id for row in rows))
+    return {
+        row.service_id: _ExpiryWarningCandidate(
+            service_id=row.service_id,
+            container_id=row.container_id,
+            created_at=row.created_at,
+            expiration_hours=row.expiration_hours,
+            deleted_at=row.deleted_at,
+        )
+        for row in rows
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -248,12 +383,18 @@ async def expire_containers(service_id: Optional[str] = None) -> list[str]:
             if session_counts is not None and (
                 session_counts.busy > 0 or session_counts.retry > 0
             ):
-                if await _container.auto_renew_expired_container(candidate):
+                if await _renew_and_notify(
+                    candidate,
+                    "当前沙箱会话尚未结束，已被保护性自动续期",
+                ):
                     renewed.append(container_id)
                 continue
 
             if await _task_is_running(candidate):
-                if await _container.auto_renew_expired_container(candidate):
+                if await _renew_and_notify(
+                    candidate,
+                    "当前沙箱跑批尚未结束，已被保护性自动续期",
+                ):
                     renewed.append(container_id)
                 continue
 
@@ -277,7 +418,10 @@ async def expire_containers(service_id: Optional[str] = None) -> list[str]:
                     )
                     has_uncommitted_changes = False
                 if has_uncommitted_changes:
-                    if await _container.auto_renew_expired_container(candidate):
+                    if await _renew_and_notify(
+                        candidate,
+                        "当前沙箱的代码尚未推送至码云，已被保护性自动续期",
+                    ):
                         renewed.append(container_id)
                     continue
 
@@ -317,6 +461,19 @@ async def expire_containers(service_id: Optional[str] = None) -> list[str]:
     if renewed:
         logger.info("自动续期: 延长 %d 个容器", len(renewed))
     return expired
+
+
+async def _renew_and_notify(
+    candidate: _container.RenewalCandidate,
+    message: str,
+) -> bool:
+    """仅在受保护的续期更新成功提交后发送通知。"""
+    if not await _container.auto_renew_expired_container(candidate):
+        return False
+    from infra.zh_robot import notify
+
+    notify(candidate.user_id, "沙箱续期通知", message, style=1)
+    return True
 
 
 async def _task_is_running(candidate: _container.RenewalCandidate) -> bool:
@@ -1195,6 +1352,7 @@ def _discard_cached_status(container_id: str) -> None:
 def discard_container_status(container_id: str) -> None:
     """Remove cached runtime data after backend ID replacement or deletion."""
     _discard_cached_status(container_id)
+    reset_expiry_warning_cache(container_id)
 
 
 def mark_container_stop_requested(container_id: str) -> None:
@@ -1242,12 +1400,12 @@ async def _run_cycle(*, startup: bool = False) -> list[str]:
     async with _scheduler_cycle_lock():
         # noinspection broad-exception
         try:
-            service_ids = await _cycle_service_ids()
+            candidates = await _cycle_candidates()
         except Exception:  # noqa: BLE001
             logger.exception("Scheduler 候选扫描失败")
             if startup:
                 raise
-            service_ids = []
+            candidates = {}
 
         async def process_service(
             service_id: str,
@@ -1269,6 +1427,12 @@ async def _run_cycle(*, startup: bool = False) -> list[str]:
                 "Token 补齐",
                 lambda: fill_missing_api_tokens(service_id),
             )
+            candidate = candidates[service_id]
+            if _expiry_warning_due(candidate, _now()):
+                await run_step(
+                    "到期预警检查",
+                    lambda: scan_expiry_warnings(service_id, _candidates=[candidate]),
+                )
             expired = await run_step(
                 "到期检查",
                 lambda: expire_containers(service_id),
@@ -1288,7 +1452,7 @@ async def _run_cycle(*, startup: bool = False) -> list[str]:
             )
 
         results = await _run_bounded(
-            service_ids,
+            list(candidates),
             process_service,
             label="服务生命周期",
             on_error=lambda _: ([], [], []),
