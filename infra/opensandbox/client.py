@@ -465,10 +465,10 @@ class OpenSandboxClient:
 
         return normalize_log_text(result.content)
 
-    async def has_uncommitted_changes(
+    async def has_uncommitted_or_unpushed_changes(
         self, container_id: str, repository_name: str
     ) -> bool:
-        """检查 /app 下指定 Git 仓库是否有已跟踪或未跟踪变更。"""
+        """检查 /app 下指定 Git 仓库是否有未提交或未推送变更。"""
         if (
             not repository_name
             or repository_name in {".", ".."}
@@ -532,7 +532,36 @@ class OpenSandboxClient:
                 if message.text:
                     has_changes = True
 
-            status_result = await asyncio.wait_for(
+            try:
+                status_result = await asyncio.wait_for(
+                    command_service.run(
+                        [
+                            "git",
+                            "-c",
+                            "core.fsmonitor=false",
+                            "--no-optional-locks",
+                            "-C",
+                            repository_path,
+                            "status",
+                            "--porcelain",
+                            "--untracked-files=normal",
+                        ],
+                        opts=opts,
+                        handlers=ExecutionHandlers(
+                            on_stdout=capture_status,
+                            skip_accumulation=True,
+                        ),
+                    ),
+                    timeout=7.0,
+                )
+                if status_result.error or status_result.exit_code != 0:
+                    logger.debug("Git 状态检查失败: %s", container_id)
+                elif has_changes:
+                    return True
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Git 状态检查异常: %s [%s]", container_id, type(exc).__name__)
+
+            ahead_result = await asyncio.wait_for(
                 command_service.run(
                     [
                         "git",
@@ -541,22 +570,20 @@ class OpenSandboxClient:
                         "--no-optional-locks",
                         "-C",
                         repository_path,
-                        "status",
-                        "--porcelain",
-                        "--untracked-files=normal",
+                        "rev-list",
+                        "--count",
+                        "@{upstream}..HEAD",
                     ],
                     opts=opts,
-                    handlers=ExecutionHandlers(
-                        on_stdout=capture_status,
-                        skip_accumulation=True,
-                    ),
                 ),
                 timeout=7.0,
             )
-            if status_result.error or status_result.exit_code != 0:
-                logger.debug("Git 状态检查失败: %s", container_id)
+            if ahead_result.error or ahead_result.exit_code != 0:
                 return False
-            return has_changes
+            ahead = "".join(
+                getattr(message, "text", "") for message in ahead_result.logs.stdout
+            ).strip()
+            return int(ahead) > 0
         except Exception as exc:  # noqa: BLE001
             logger.debug("Git 状态检查异常: %s [%s]", container_id, type(exc).__name__)
             return False

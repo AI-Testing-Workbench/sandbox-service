@@ -404,20 +404,20 @@ async def expire_containers(service_id: Optional[str] = None) -> list[str]:
                 and candidate.gitee_repository.strip()
             ):
                 try:
-                    has_uncommitted_changes = (
-                        await _container.get_opensandbox_client().has_uncommitted_changes(
+                    has_uncommitted_or_unpushed_changes = (
+                        await _container.get_opensandbox_client().has_uncommitted_or_unpushed_changes(
                             candidate.container_id,
                             candidate.gitee_repository,
                         )
                     )
-                except Exception as exc:  # noqa: BLE001 Git signal is independent and fail-closed.
+                except Exception as exc:  # noqa: BLE001 Git 信号独立检查，失败时按未命中处理。
                     logger.warning(
-                        "Git 未提交变更查询失败，跳过 Git 续期信号: %s [%s]",
+                        "Git 未提交或未推送状态查询失败，跳过 Git 续期信号: %s [%s]",
                         candidate.service_id,
                         type(exc).__name__,
                     )
-                    has_uncommitted_changes = False
-                if has_uncommitted_changes:
+                    has_uncommitted_or_unpushed_changes = False
+                if has_uncommitted_or_unpushed_changes:
                     if await _renew_and_notify(
                         candidate,
                         "当前沙箱的代码尚未推送至码云，已被保护性自动续期",
