@@ -257,6 +257,30 @@ async def expire_containers(service_id: Optional[str] = None) -> list[str]:
                     renewed.append(container_id)
                 continue
 
+            if (
+                candidate.gitee_url.strip()
+                and candidate.gitee_user.strip()
+                and candidate.gitee_repository.strip()
+            ):
+                try:
+                    has_uncommitted_changes = (
+                        await _container.get_opensandbox_client().has_uncommitted_changes(
+                            candidate.container_id,
+                            candidate.gitee_repository,
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001 Git signal is independent and fail-closed.
+                    logger.warning(
+                        "Git 未提交变更查询失败，跳过 Git 续期信号: %s [%s]",
+                        candidate.service_id,
+                        type(exc).__name__,
+                    )
+                    has_uncommitted_changes = False
+                if has_uncommitted_changes:
+                    if await _container.auto_renew_expired_container(candidate):
+                        renewed.append(container_id)
+                    continue
+
             if isinstance(session_error, (TestAgentAuthFailedError, TestAgentUnavailableError)):
                 logger.warning(
                     "OpenCode 会话查询失败，按到期策略业务删除: %s [%s]",

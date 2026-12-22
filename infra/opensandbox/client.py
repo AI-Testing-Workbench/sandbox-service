@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import logging
+import unicodedata
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, TypeVar
@@ -463,6 +464,115 @@ class OpenSandboxClient:
             raise OpenSandboxError("获取容器日志失败") from exc
 
         return normalize_log_text(result.content)
+
+    async def has_uncommitted_changes(
+        self, container_id: str, repository_name: str
+    ) -> bool:
+        """检查 /app 下指定 Git 仓库是否有已跟踪或未跟踪变更。"""
+        if (
+            not repository_name
+            or repository_name in {".", ".."}
+            or "/" in repository_name
+            or "\\" in repository_name
+            or any(unicodedata.category(char) == "Cc" for char in repository_name)
+        ):
+            return False
+
+        from opensandbox.adapters.factory import AdapterFactory
+        from opensandbox.constants import DEFAULT_EXECD_PORT
+        from opensandbox.models.execd import ExecutionHandlers, OutputMessage, RunCommandOpts
+
+        repository_path = f"/app/{repository_name}"
+        sandbox_service = None
+        command_service = None
+        try:
+            factory = AdapterFactory(self._config)
+            sandbox_service = factory.create_sandbox_service()
+            endpoint = await asyncio.wait_for(
+                sandbox_service.get_sandbox_endpoint(
+                    container_id,
+                    DEFAULT_EXECD_PORT,
+                    self._config.use_server_proxy,
+                ),
+                timeout=5.0,
+            )
+            endpoint.endpoint = rewrite_loopback_endpoint(endpoint.endpoint)
+            command_service = factory.create_command_service(endpoint)
+            opts = RunCommandOpts(timeout=timedelta(seconds=5))
+            root_result = await asyncio.wait_for(
+                command_service.run(
+                    [
+                        "git",
+                        "-c",
+                        "core.fsmonitor=false",
+                        "--no-optional-locks",
+                        "-C",
+                        repository_path,
+                        "rev-parse",
+                        "--show-toplevel",
+                    ],
+                    opts=opts,
+                ),
+                timeout=7.0,
+            )
+            if root_result.error or root_result.exit_code != 0:
+                logger.debug("Git 仓库根目录检查失败: %s", container_id)
+                return False
+            root = "".join(
+                getattr(message, "text", "")
+                for message in root_result.logs.stdout
+            ).rstrip("\r\n")
+            if root != repository_path:
+                return False
+
+            has_changes = False
+
+            async def capture_status(message: OutputMessage) -> None:
+                nonlocal has_changes
+                if message.text:
+                    has_changes = True
+
+            status_result = await asyncio.wait_for(
+                command_service.run(
+                    [
+                        "git",
+                        "-c",
+                        "core.fsmonitor=false",
+                        "--no-optional-locks",
+                        "-C",
+                        repository_path,
+                        "status",
+                        "--porcelain",
+                        "--untracked-files=normal",
+                    ],
+                    opts=opts,
+                    handlers=ExecutionHandlers(
+                        on_stdout=capture_status,
+                        skip_accumulation=True,
+                    ),
+                ),
+                timeout=7.0,
+            )
+            if status_result.error or status_result.exit_code != 0:
+                logger.debug("Git 状态检查失败: %s", container_id)
+                return False
+            return has_changes
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Git 状态检查异常: %s [%s]", container_id, type(exc).__name__)
+            return False
+        finally:
+            if command_service is not None:
+                # noinspection broad-exception
+                try:
+                    await asyncio.wait_for(getattr(command_service, "aclose")(), timeout=5.0)
+                except Exception:  # noqa: BLE001
+                    pass
+            if sandbox_service is not None:
+                # noinspection broad-exception
+                try:
+                    await asyncio.wait_for(_close_sdk_service(sandbox_service), timeout=5.0)
+                except Exception:  # noqa: BLE001
+                    pass
 
     async def _get_metrics_raw(self, container_id: str) -> object:
         """通过直连 execd 端点获取 metrics；仅修正服务容器不可达的 loopback 主机。"""

@@ -899,6 +899,9 @@ class RenewalCandidate:
     created_at: str
     expiration_hours: int
     renew_count: int
+    gitee_url: str = ""
+    gitee_user: str = ""
+    gitee_repository: str = ""
 
 
 @dataclass(frozen=True)
@@ -2594,6 +2597,9 @@ async def get_expired_renewal_candidate(
                 created_at=row.created_at,
                 expiration_hours=row.expiration_hours,
                 renew_count=row.renew_count,
+                gitee_url=row.gitee_url or "",
+                gitee_user=row.gitee_user or "",
+                gitee_repository=row.gitee_repository or "",
             )
 
 
@@ -2611,6 +2617,9 @@ async def auto_renew_expired_container(candidate: RenewalCandidate) -> bool:
                     or row.created_at != candidate.created_at
                     or row.expiration_hours != candidate.expiration_hours
                     or row.renew_count != candidate.renew_count
+                    or (row.gitee_url or "") != candidate.gitee_url
+                    or (row.gitee_user or "") != candidate.gitee_user
+                    or (row.gitee_repository or "") != candidate.gitee_repository
                     or row.deleted_at is not None
                     or row.stop_at is not None
                     or row.expiration_hours <= 0
