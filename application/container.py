@@ -1121,6 +1121,7 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
         git_session = get_git_session_store().create_session(
             params.user_id,
             wait_for_container=True,
+            skip_git=params.skip_git,
         )
         service_id = git_session.service_id
         if service_id is None:
@@ -1711,6 +1712,7 @@ async def _create_and_register_container(
             raise ExternalDependencyError("绑定 Git 初始化会话失败") from exc
 
         created_at = _now_iso()
+        get_git_session_store().set_session_created_at(service_id, created_at)
         expiration_hours, weekend_extended = _creation_expiration_hours(created_at, expiration_hours)
         row = ContainerRow(
             container_id=container_id,
@@ -2107,12 +2109,16 @@ def _status_view_from_runtime(
     runtime: CachedRuntimeStatus,
 ) -> ContainerStatusView:
     runtime_status = runtime.runtime_status or runtime.status
-    business_status = resolve_container_status(row.git_fin_status, runtime_status)
+    projected_git_status = get_git_session_store().ordinary_git_projection(
+        row.service_id,
+        row.git_fin_status,
+    )
+    business_status = resolve_container_status(projected_git_status, runtime_status)
     return ContainerStatusView(
         container_id=row.container_id,
         service_id=row.service_id,
         status=business_status,
-        git_fin_status=get_public_git_fin_status(row.git_fin_status),
+        git_fin_status=get_public_git_fin_status(projected_git_status),
         container_type=row.container_type,
         endpoint=runtime.endpoint,
         api_url=(
@@ -2385,6 +2391,10 @@ def _stopped_status_view(row: ContainerRow) -> ContainerStatusView:
     from scheduler.lifecycle import get_cached_status
 
     cached_status = get_cached_status(row.container_id)
+    projected_git_status = get_git_session_store().ordinary_git_projection(
+        row.service_id,
+        row.git_fin_status,
+    )
     lifecycle_status = (
         ContainerStatus.PENDING
         if cached_status is ContainerStatus.PENDING
@@ -2393,7 +2403,7 @@ def _stopped_status_view(row: ContainerRow) -> ContainerStatusView:
     return ContainerStatusView(
         container_id=row.container_id,
         service_id=row.service_id,
-        status=resolve_container_status(row.git_fin_status, lifecycle_status),
+        status=resolve_container_status(projected_git_status, lifecycle_status),
         renew_count=row.renew_count,
         container_type=row.container_type,
         started_at=None,
@@ -2404,7 +2414,7 @@ def _stopped_status_view(row: ContainerRow) -> ContainerStatusView:
         api_token=row.api_token,
         gitee_user=row.gitee_user,
         gitee_repository=row.gitee_repository,
-        git_fin_status=get_public_git_fin_status(row.git_fin_status),
+        git_fin_status=get_public_git_fin_status(projected_git_status),
         auto_test_id=row.auto_test_id,
         source_business_id=row.source_business_id,
         task_type=row.task_type,
@@ -3702,23 +3712,40 @@ async def _to_admin_view(
 ) -> AdminContainerView:
     cpu_usage: Optional[float] = None
     memory_usage: Optional[float] = None
+    endpoint: Optional[str] = None
     api_url: Optional[str] = None
     novnc_url: Optional[str] = None
+    started_at: Optional[str] = None
     # 有效期来自持久化业务字段，不能依赖运行时状态缓存。
     expires_at = add_hours_to_iso(row.created_at, row.expiration_hours)
     if row.deleted_at is not None:
         status = ContainerStatus.BUSINESS_DELETED
-        endpoint: Optional[str] = None
-        started_at: Optional[str] = None
     else:
-        runtime = runtime_view or await _get_admin_runtime(row)
-        status = runtime.status
-        endpoint = runtime.endpoint
-        api_url = runtime.api_url
-        novnc_url = runtime.novnc_url
-        started_at = runtime.started_at
-        cpu_usage = runtime.cpu_usage
-        memory_usage = runtime.memory_usage
+        projected_git_status = get_git_session_store().ordinary_git_projection(
+            row.service_id,
+            row.git_fin_status,
+        )
+        if runtime_view is not None:
+            status = runtime_view.status
+        else:
+            runtime = await _get_admin_runtime(row)
+            status = resolve_container_status(
+                projected_git_status,
+                runtime.status,
+            )
+            endpoint = runtime.endpoint
+            api_url = runtime.api_url
+            novnc_url = runtime.novnc_url
+            started_at = runtime.started_at
+            cpu_usage = runtime.cpu_usage
+            memory_usage = runtime.memory_usage
+        if runtime_view is not None:
+            endpoint = runtime_view.endpoint
+            api_url = runtime_view.api_url
+            novnc_url = runtime_view.novnc_url
+            started_at = runtime_view.started_at
+            cpu_usage = runtime_view.cpu_usage
+            memory_usage = runtime_view.memory_usage
 
     return AdminContainerView(
         container_id=row.container_id,
@@ -3736,7 +3763,12 @@ async def _to_admin_view(
         renew_count=row.renew_count,
         authorize_general_account=bool(row.authorize_general_account),
         status=status,
-        git_fin_status=get_public_git_fin_status(row.git_fin_status),
+        git_fin_status=get_public_git_fin_status(
+            get_git_session_store().ordinary_git_projection(
+                row.service_id,
+                row.git_fin_status,
+            )
+        ),
         endpoint=endpoint,
         api_url=api_url,
         novnc_url=novnc_url,

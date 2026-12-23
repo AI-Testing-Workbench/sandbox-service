@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Annotated, Literal, cast
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Header, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from application import git_api as git_service
@@ -20,6 +20,7 @@ from interfaces.common import ErrorResponse, api_responses
 
 __all__ = [
     "GitStateResponse",
+    "GitStateV2Response",
     "GitReportRequest",
     "GitReportResponse",
     "GitCredentialSubmitRequest",
@@ -33,6 +34,14 @@ class GitStateResponse(BaseModel):
     """Git 详细初始化状态"""
 
     git_status: GitStatus = Field(description="Git 初始化详细状态")
+
+
+class GitStateV2Response(BaseModel):
+    """Git V2 详细初始化状态"""
+
+    git_status: GitStatus | Literal["legacy_clone"] = Field(
+        description="Git V2 初始化详细状态"
+    )
 
 
 class GitReportRequest(BaseModel):
@@ -102,11 +111,24 @@ router = APIRouter(
     "/{service_id}/state",
     response_model=GitStateResponse,
     responses=api_responses("成功", 200, 401, 404, 409),
+    deprecated=True,
 )
-async def get_git_state(service_id: str, operator_user_id: OperatorUserId) -> GitStateResponse:
+async def get_git_state(
+    service_id: str,
+    operator_user_id: OperatorUserId,
+    clone_protocol: Annotated[
+        str | None,
+        Header(alias="X-Clone-Protocol", examples=["1"]),
+    ] = None,
+) -> GitStateResponse:
     """获取 Git 详细状态。"""
+    _ = clone_protocol
     return GitStateResponse(
-        git_status=await git_service.get_git_state(service_id, operator_user_id)
+        git_status=await git_service.get_git_state(
+            service_id,
+            operator_user_id,
+            protocol=1,
+        )
     )
 
 
@@ -115,18 +137,76 @@ async def get_git_state(service_id: str, operator_user_id: OperatorUserId) -> Gi
     response_model=GitReportResponse,
     status_code=200,
     responses=api_responses("成功", 200, 400, 401, 404, 409, 502),
+    deprecated=True,
 )
 async def report_git_state(
     service_id: str,
     request: GitReportRequest,
     operator_user_id: OperatorUserId,
+    clone_protocol: Annotated[
+        str | None,
+        Header(alias="X-Clone-Protocol", examples=["1"]),
+    ] = None,
 ) -> GitReportResponse:
     """统一接收 Git 中间状态和最终状态。"""
+    _ = clone_protocol
     return GitReportResponse(
         git_status=await git_service.report_git_status(
             service_id,
             operator_user_id,
             request.git_status,
+            protocol=1,
+        )
+    )
+
+
+@router.get(
+    "/v2/{service_id}/state",
+    response_model=GitStateV2Response,
+    responses=api_responses("成功", 200, 400, 401, 404, 409),
+)
+async def get_git_state_v2(
+    service_id: str,
+    operator_user_id: OperatorUserId,
+    clone_protocol: Annotated[
+        Literal["2"],
+        Header(alias="X-Clone-Protocol", examples=["2"]),
+    ],
+) -> GitStateV2Response:
+    """获取 Git V2 详细状态。"""
+    _ = clone_protocol
+    return GitStateV2Response(
+        git_status=await git_service.get_git_state(
+            service_id,
+            operator_user_id,
+            protocol=2,
+        )
+    )
+
+
+@router.post(
+    "/v2/{service_id}/report",
+    response_model=GitReportResponse,
+    status_code=200,
+    responses=api_responses("成功", 200, 400, 401, 404, 409, 502),
+)
+async def report_git_state_v2(
+    service_id: str,
+    request: GitReportRequest,
+    operator_user_id: OperatorUserId,
+    clone_protocol: Annotated[
+        Literal["2"],
+        Header(alias="X-Clone-Protocol", examples=["2"]),
+    ],
+) -> GitReportResponse:
+    """接收 Git V2 详细状态。"""
+    _ = clone_protocol
+    return GitReportResponse(
+        git_status=await git_service.report_git_status(
+            service_id,
+            operator_user_id,
+            request.git_status,
+            protocol=2,
         )
     )
 

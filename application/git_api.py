@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Literal, Optional, overload
 
 from application.blacklist import ensure_user_not_blacklisted
 from application.git_credentials import (
@@ -55,7 +55,30 @@ __all__ = [
 ]
 
 
-async def get_git_state(service_id: str, operator_user_id: Optional[str]) -> GitStatus:
+@overload
+async def get_git_state(
+    service_id: str,
+    operator_user_id: Optional[str],
+    *,
+    protocol: Literal[1] = 1,
+) -> GitStatus: ...
+
+
+@overload
+async def get_git_state(
+    service_id: str,
+    operator_user_id: Optional[str],
+    *,
+    protocol: Literal[2],
+) -> GitStatus | Literal["legacy_clone"]: ...
+
+
+async def get_git_state(
+    service_id: str,
+    operator_user_id: Optional[str],
+    *,
+    protocol: Literal[1, 2] = 1,
+) -> GitStatus | Literal["legacy_clone"]:
     """读取资源的详细 Git 状态。"""
     operator_user_id = _require_operator_user_id(operator_user_id)
     ensure_user_not_blacklisted(operator_user_id)
@@ -64,19 +87,45 @@ async def get_git_state(service_id: str, operator_user_id: Optional[str]) -> Git
         operator_user_id,
     )
     if resource.session is not None:
-        return resource.session.git_status
-    if resource.git_fin_status is None:
+        actual_status = resource.session.git_status
+    elif resource.git_fin_status is None:
         raise GitSessionEndedError("Git 初始化会话已结束或无法恢复")
-    try:
-        return GitStatus(resource.git_fin_status)
-    except ValueError as exc:
-        raise ExternalDependencyError("Git 最终状态数据无效") from exc
+    else:
+        try:
+            actual_status = GitStatus(resource.git_fin_status)
+        except ValueError as exc:
+            raise ExternalDependencyError("Git 最终状态数据无效") from exc
+    return get_git_session_store().protocol_state(
+        service_id,
+        protocol,
+        actual_status,
+    )
 
 
 async def report_git_status(
     service_id: str,
     operator_user_id: Optional[str],
     git_status: str | GitStatus,
+    *,
+    protocol: Literal[1, 2] = 1,
+) -> GitStatus:
+    """Serialize status reports for one service while allowing other services through."""
+    store = get_git_session_store()
+    async with store.serialize_status_report(service_id):
+        return await _report_git_status_unlocked(
+            service_id,
+            operator_user_id,
+            git_status,
+            protocol=protocol,
+        )
+
+
+async def _report_git_status_unlocked(
+    service_id: str,
+    operator_user_id: Optional[str],
+    git_status: str | GitStatus,
+    *,
+    protocol: Literal[1, 2] = 1,
 ) -> GitStatus:
     """接收中间状态或最终状态；最终状态成功写库后才清理会话。"""
     incoming_status = _status_for_log(git_status)
@@ -101,6 +150,7 @@ async def report_git_status(
                 service_id,
                 operator_user_id,
             )
+            store.note_protocol_starting(service_id, protocol)
             current_status = starting_session.git_status.value
             return status
         current_status = "unknown"
