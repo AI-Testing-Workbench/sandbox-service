@@ -1214,6 +1214,7 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
                 resource_limits=await _resource_limits(params),
                 volumes=volumes,
                 enable_testagent_auto_start=params.enable_testagent_auto_start,
+                skip_git=params.skip_git,
             )
         except Exception as exc:
             try:
@@ -1254,6 +1255,7 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
         try:
             await _wait_for_container_running(opensandbox_client, container_id)
             get_git_session_store().mark_container_running(service_id)
+            await opensandbox_client.wait_for_ssh(container_id)
         except asyncio.CancelledError:
             await _cleanup_created_container(
                 container_id,
@@ -1277,7 +1279,7 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
                     await ContainerRepository(session).delete(container_id)
             except Exception:  # noqa: BLE001
                 logger.exception("容器未能启动且数据库记录清理失败: %s", container_id)
-            _raise_backend_service_error("等待容器运行", exc)
+            _raise_backend_service_error("等待容器运行或 SSH 就绪", exc)
 
         if params.skip_git:
             try:
@@ -1556,6 +1558,7 @@ def _sandbox_create_kwargs(
     resource_limits: dict[str, str],
     volumes: Optional[list[SandboxVolume]],
     enable_testagent_auto_start: bool = True,
+    skip_git: bool = False,
 ) -> dict[str, Any]:
     """Build common OpenSandbox metadata, environment, resources, and volumes."""
     env = {
@@ -1565,6 +1568,7 @@ def _sandbox_create_kwargs(
         "TESTAGENT_CLOUD_SERVICE_ID": service_id,
         "TESTAGENT_CLOUD_SERVICE_URL": settings.service_url,
         "TESTAGENT_AUTO_START": "1" if enable_testagent_auto_start else "0",
+        "TESTAGENT_CLOUD_SKIP_GIT": "1" if skip_git else "0",
         "TESTAGENT_CLOUD_GITEE_USER": gitee_user,
         "TESTAGENT_CLOUD_GITEE_REPOSITORY": gitee_repository,
         "TESTAGENT_CLOUD_GITEE_BRANCH": gitee_branch or "",
@@ -3000,6 +3004,12 @@ async def _rebuild_backend(
         discard_container_status(previous_container_id)
         if restore_data is not None:
             store.resume_suspended_session(service_id)
+        try:
+            await client.wait_for_ssh(new_container_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            _raise_backend_service_error("等待重建容器 SSH 就绪", exc)
         return new_container_id
 
 

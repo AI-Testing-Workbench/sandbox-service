@@ -70,6 +70,10 @@ __all__ = [
 _DEFAULT_RESOURCE_LIMITS: dict[str, str] = {"cpu": "1", "memory": "1Gi"}
 _SANDBOX_LIST_PAGE_SIZE = 100
 _METRICS_TIMEOUT_SECONDS = 2.0
+_SSH_READY_TIMEOUT_SECONDS = 120.0
+_SSH_PROBE_IO_TIMEOUT_SECONDS = 2.0
+_SSH_PROBE_INTERVAL_SECONDS = 1.0
+_SSH_EXECD_REQUEST_TIMEOUT_SECONDS = 125.0
 _TIMEZONE = ZoneInfo(Constants.TIMEZONE.value)
 _STOP_IDEMPOTENT_STATES = frozenset({
     "PAUSED",
@@ -600,6 +604,109 @@ class OpenSandboxClient:
                     await asyncio.wait_for(_close_sdk_service(sandbox_service), timeout=5.0)
                 except Exception:  # noqa: BLE001
                     pass
+
+    async def wait_for_ssh(self, container_id: str) -> None:
+        """Wait for an SSH banner using one container-directed exec request."""
+        from opensandbox.adapters.factory import AdapterFactory
+        from opensandbox.constants import DEFAULT_EXECD_PORT
+        from opensandbox.models.execd import RunCommandOpts
+
+        # Keep the complete connect + banner read under one per-attempt deadline.
+        probe = f"""import socket,sys,time
+port=int(sys.argv[1]); deadline=time.monotonic()+{_SSH_READY_TIMEOUT_SECONDS}
+while True:
+ remaining=deadline-time.monotonic()
+ if remaining<=0: sys.exit(124)
+ attempt=min({_SSH_PROBE_IO_TIMEOUT_SECONDS},remaining); started=time.monotonic()
+ try:
+  sock=socket.create_connection(('127.0.0.1',port),timeout=attempt)
+  with sock:
+   banner=b''
+   while len(banner)<4:
+    left=attempt-(time.monotonic()-started)
+    if left<=0: break
+    sock.settimeout(left)
+    chunk=sock.recv(4-len(banner))
+    if not chunk: break
+    banner+=chunk
+   if banner==b'SSH-': print('SSH_READY'); sys.exit(0)
+ except (OSError,TimeoutError): pass
+ remaining=deadline-time.monotonic()
+ if remaining>0: time.sleep(min({_SSH_PROBE_INTERVAL_SECONDS},remaining))
+"""
+        sandbox_service = None
+        command_service = None
+        try:
+            factory = AdapterFactory(
+                self._config.model_copy(
+                    update={
+                        "request_timeout": timedelta(
+                            seconds=_SSH_EXECD_REQUEST_TIMEOUT_SECONDS
+                        ),
+                        "headers": dict(self._config.headers),
+                    }
+                )
+            )
+            sandbox_service = factory.create_sandbox_service()
+            endpoint = await asyncio.wait_for(
+                sandbox_service.get_sandbox_endpoint(
+                    container_id,
+                    DEFAULT_EXECD_PORT,
+                    self._config.use_server_proxy,
+                ),
+                timeout=5.0,
+            )
+            endpoint.endpoint = rewrite_loopback_endpoint(endpoint.endpoint)
+            command_service = factory.create_command_service(endpoint)
+            execution = await asyncio.wait_for(
+                command_service.run(
+                    ["python3", "-c", probe, str(Constants.CONTAINER_SSH_PORT.value)],
+                    opts=RunCommandOpts(
+                        timeout=timedelta(seconds=_SSH_EXECD_REQUEST_TIMEOUT_SECONDS)
+                    ),
+                ),
+                timeout=_SSH_EXECD_REQUEST_TIMEOUT_SECONDS,
+            )
+            output = "".join(
+                getattr(message, "text", "") for message in execution.logs.stdout
+            )
+            if (
+                execution.error is not None
+                or execution.exit_code != 0
+                or "SSH_READY" not in output
+            ):
+                raise OpenSandboxError("容器 SSH 未就绪或 exec 执行失败")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "OpenSandbox 等待 SSH 就绪失败: %s: %s: %s",
+                container_id,
+                type(exc).__name__,
+                exc,
+            )
+            raise OpenSandboxError("等待容器 SSH 就绪失败") from exc
+        finally:
+            if command_service is not None:
+                # noinspection broad-exception
+                try:
+                    close_command_service = getattr(command_service, "aclose", None)
+                    if close_command_service is not None:
+                        await asyncio.wait_for(close_command_service(), timeout=5.0)
+                    else:
+                        await asyncio.wait_for(
+                            _close_sdk_service(command_service), timeout=5.0
+                        )
+                except Exception:  # noqa: BLE001
+                    logger.warning("OpenSandbox SSH exec 客户端释放失败: %s", container_id)
+            if sandbox_service is not None:
+                # noinspection broad-exception
+                try:
+                    await asyncio.wait_for(
+                        _close_sdk_service(sandbox_service), timeout=5.0
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.warning("OpenSandbox SSH endpoint 客户端释放失败: %s", container_id)
 
     async def _get_metrics_raw(self, container_id: str) -> object:
         """通过直连 execd 端点获取 metrics；仅修正服务容器不可达的 loopback 主机。"""
