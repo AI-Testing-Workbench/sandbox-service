@@ -2941,6 +2941,7 @@ async def _rebuild_backend(
             enable_testagent_auto_start=(
                 replacement.enable_testagent_auto_start if replacement is not None else True
             ),
+            skip_git=True,
         )
 
         client = get_opensandbox_client()
