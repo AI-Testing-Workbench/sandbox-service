@@ -169,17 +169,16 @@ async def get_git_state_v2(
     service_id: str,
     operator_user_id: OperatorUserId,
     clone_protocol: Annotated[
-        Literal["2"],
-        Header(alias="X-Clone-Protocol", examples=["2"]),
+        Literal["2", "3"],
+        Header(alias="X-Clone-Protocol", examples=["2", "3"]),
     ],
 ) -> GitStateV2Response:
     """获取 Git V2 详细状态。"""
-    _ = clone_protocol
     return GitStateV2Response(
         git_status=await git_service.get_git_state(
             service_id,
             operator_user_id,
-            protocol=2,
+            protocol=cast(Literal[2, 3], int(clone_protocol)),
         )
     )
 
@@ -195,18 +194,17 @@ async def report_git_state_v2(
     request: GitReportRequest,
     operator_user_id: OperatorUserId,
     clone_protocol: Annotated[
-        Literal["2"],
-        Header(alias="X-Clone-Protocol", examples=["2"]),
+        Literal["2", "3"],
+        Header(alias="X-Clone-Protocol", examples=["2", "3"]),
     ],
 ) -> GitReportResponse:
     """接收 Git V2 详细状态。"""
-    _ = clone_protocol
     return GitReportResponse(
         git_status=await git_service.report_git_status(
             service_id,
             operator_user_id,
             request.git_status,
-            protocol=2,
+            protocol=cast(Literal[2, 3], int(clone_protocol)),
         )
     )
 

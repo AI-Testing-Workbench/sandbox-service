@@ -73,11 +73,29 @@ async def get_git_state(
 ) -> GitStatus | Literal["legacy_clone"]: ...
 
 
+@overload
 async def get_git_state(
     service_id: str,
     operator_user_id: Optional[str],
     *,
-    protocol: Literal[1, 2] = 1,
+    protocol: Literal[3],
+) -> GitStatus: ...
+
+
+@overload
+async def get_git_state(
+    service_id: str,
+    operator_user_id: Optional[str],
+    *,
+    protocol: Literal[2, 3],
+) -> GitStatus | Literal["legacy_clone"]: ...
+
+
+async def get_git_state(
+    service_id: str,
+    operator_user_id: Optional[str],
+    *,
+    protocol: Literal[1, 2, 3] = 1,
 ) -> GitStatus | Literal["legacy_clone"]:
     """读取资源的详细 Git 状态。"""
     operator_user_id = _require_operator_user_id(operator_user_id)
@@ -87,6 +105,7 @@ async def get_git_state(
         operator_user_id,
     )
     if resource.session is not None:
+        # protocol_state prefers its locked snapshot while the session is active.
         actual_status = resource.session.git_status
     elif resource.git_fin_status is None:
         raise GitSessionEndedError("Git 初始化会话已结束或无法恢复")
@@ -107,7 +126,7 @@ async def report_git_status(
     operator_user_id: Optional[str],
     git_status: str | GitStatus,
     *,
-    protocol: Literal[1, 2] = 1,
+    protocol: Literal[1, 2, 3] = 1,
 ) -> GitStatus:
     """Serialize status reports for one service while allowing other services through."""
     store = get_git_session_store()
@@ -125,7 +144,7 @@ async def _report_git_status_unlocked(
     operator_user_id: Optional[str],
     git_status: str | GitStatus,
     *,
-    protocol: Literal[1, 2] = 1,
+    protocol: Literal[1, 2, 3] = 1,
 ) -> GitStatus:
     """接收中间状态或最终状态；最终状态成功写库后才清理会话。"""
     incoming_status = _status_for_log(git_status)
@@ -149,8 +168,8 @@ async def _report_git_status_unlocked(
             starting_session = await store.prepare_starting_session(
                 service_id,
                 operator_user_id,
+                protocol=protocol,
             )
-            store.note_protocol_starting(service_id, protocol)
             current_status = starting_session.git_status.value
             return status
         current_status = "unknown"

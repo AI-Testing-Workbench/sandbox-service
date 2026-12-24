@@ -75,6 +75,7 @@ class GitInitializationSession:
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     skip_git: bool = False
     v2_starting_seen: bool = False
+    v3_starting_seen: bool = False
     v1_starting_seen: bool = False
     v1_compat_waiting_pending: bool = True
 
@@ -108,7 +109,7 @@ class GitSessionStore:
         self._by_service_id: dict[str, GitInitializationSession] = {}
         self._by_container_id: dict[str, GitInitializationSession] = {}
         self._ended_service_sessions: dict[
-            str, tuple[str, Optional[GitStatus], datetime, bool, bool, bool, bool]
+            str, tuple[str, Optional[GitStatus], datetime, bool, bool, bool, bool, bool]
         ] = {}
         self._ended_service_order: deque[str] = deque()
         self._report_locks: dict[
@@ -365,6 +366,7 @@ class GitSessionStore:
                 created_at = session.created_at
                 skip_git = session.skip_git
                 v2_starting_seen = session.v2_starting_seen
+                v3_starting_seen = session.v3_starting_seen
                 v1_starting_seen = session.v1_starting_seen
                 waiting_pending = session.v1_compat_waiting_pending
             else:
@@ -377,6 +379,7 @@ class GitSessionStore:
                     created_at,
                     skip_git,
                     v2_starting_seen,
+                    v3_starting_seen,
                     v1_starting_seen,
                     waiting_pending,
                 ) = ended
@@ -388,13 +391,25 @@ class GitSessionStore:
                     session.v1_compat_waiting_pending = False
                 elif service_id in self._ended_service_sessions:
                     ended = self._ended_service_sessions[service_id]
-                    self._ended_service_sessions[service_id] = (*ended[:6], False)
+                    self._ended_service_sessions[service_id] = (*ended[:7], False)
                 return status
 
+            if protocol == 2:
+                # Authorized protocol-2 state access ends the V1 projection atomically.
+                if session is not None:
+                    session.v1_compat_waiting_pending = False
+                else:
+                    ended = self._ended_service_sessions.get(service_id)
+                    if ended is not None:
+                        self._ended_service_sessions[service_id] = (*ended[:7], False)
+
+            if protocol == 3:
+                return status
             if (
                 protocol == 2
                 and not skip_git
                 and not v2_starting_seen
+                and not v3_starting_seen
                 and not v1_starting_seen
             ):
                 return "legacy_clone"
@@ -403,7 +418,7 @@ class GitSessionStore:
                     session.v1_compat_waiting_pending = False
                 else:
                     ended = self._ended_service_sessions[service_id]
-                    self._ended_service_sessions[service_id] = (*ended[:6], False)
+                    self._ended_service_sessions[service_id] = (*ended[:7], False)
                 return GitStatus.WAITING
             return status
 
@@ -428,7 +443,7 @@ class GitSessionStore:
             ended = self._ended_service_sessions.get(service_id)
             if ended is None:
                 return git_fin_status
-            _, _, created_at, skip_git, _, _, waiting_pending = ended
+            _, _, created_at, skip_git, _, _, _, waiting_pending = ended
             if (
                 not skip_git
                 and waiting_pending
@@ -442,25 +457,40 @@ class GitSessionStore:
         with self._lock:
             session = self._by_service_id.get(service_id)
             if session is not None:
-                if protocol == 2:
-                    session.v2_starting_seen = True
-                else:
-                    session.v1_starting_seen = True
-                    session.v1_compat_waiting_pending = False
+                self._mark_protocol_starting_locked(session, protocol)
                 return
             ended = self._ended_service_sessions.get(service_id)
             if ended is None:
                 return
             values = list(ended)
-            values[4 if protocol == 2 else 5] = True
             if protocol == 1:
-                values[6] = False
+                values[6] = True
+                values[7] = False
+            elif protocol == 2:
+                values[4] = True
+            elif protocol == 3:
+                values[5] = True
             self._ended_service_sessions[service_id] = tuple(values)  # type: ignore[assignment]
+
+    @staticmethod
+    def _mark_protocol_starting_locked(
+        session: GitInitializationSession,
+        protocol: int,
+    ) -> None:
+        if protocol == 1:
+            session.v1_starting_seen = True
+            session.v1_compat_waiting_pending = False
+        elif protocol == 2:
+            session.v2_starting_seen = True
+        elif protocol == 3:
+            session.v3_starting_seen = True
 
     async def prepare_starting_session(
         self,
         service_id: str,
         operator_user_id: str,
+        *,
+        protocol: int = 1,
     ) -> GitInitializationSession:
         """等待容器运行就绪后将本次 Git 会话置于 `starting`。
 
@@ -473,7 +503,7 @@ class GitSessionStore:
         operator_user_id = _require_operator_user_id(operator_user_id)
 
         ended: Optional[
-            tuple[str, Optional[GitStatus], datetime, bool, bool, bool, bool]
+            tuple[str, Optional[GitStatus], datetime, bool, bool, bool, bool, bool]
         ] = None
         session_to_reset: Optional[GitInitializationSession] = None
         session_to_prepare: Optional[GitInitializationSession] = None
@@ -490,7 +520,8 @@ class GitSessionStore:
             else:
                 ended = self._ended_service_sessions.get(service_id)
                 if ended is not None:
-                    ended_user, ended_status, _, was_skip_git, *_ = ended
+                    ended_user, ended_status, *_ = ended
+                    was_skip_git = ended[3]
                     _ensure_user_match(ended_user, operator_user_id)
                     if was_skip_git and ended_status is GitStatus.INITIALIZED:
                         raise GitSessionEndedError(
@@ -530,12 +561,19 @@ class GitSessionStore:
                     existing_by_container = self._by_container_id.get(row.container_id)
                     if existing_by_container is not None:
                         raise BusinessConflictError("Git container_id 已被其他会话占用")
+                    previous = self._ended_service_sessions.get(service_id)
+                    if previous is not None:
+                        _ensure_user_match(previous[0], operator_user_id)
                     session = GitInitializationSession(
                         service_id=service_id,
                         service_user=row.user_id,
                         created_at=_parse_created_at(row.created_at),
                         container_id=row.container_id,
-                        v1_compat_waiting_pending=True,
+                        skip_git=previous[3] if previous is not None else False,
+                        v2_starting_seen=previous[4] if previous is not None else False,
+                        v3_starting_seen=previous[5] if previous is not None else False,
+                        v1_starting_seen=previous[6] if previous is not None else False,
+                        v1_compat_waiting_pending=previous[7] if previous is not None else True,
                     )
                     session.container_running.set()
                     self._by_service_id[service_id] = session
@@ -548,16 +586,18 @@ class GitSessionStore:
             return await self._prepare_or_reset_starting_session(
                 service_id,
                 session_to_prepare,
+                protocol,
             )
 
         if session_to_reset is not None:
-            return await self._reset_session_to_starting(session_to_reset)
+            return await self._reset_session_to_starting(session_to_reset, protocol)
         self._raise_missing_active_session(service_id)
 
     async def _prepare_or_reset_starting_session(
         self,
         service_id: str,
         session: GitInitializationSession,
+        protocol: int,
     ) -> GitInitializationSession:
         """Wait for runtime readiness before resuming or resetting a session."""
         await session.container_running.wait()
@@ -570,12 +610,14 @@ class GitSessionStore:
                 self._raise_missing_active_session(service_id)
             if session.git_status in (GitStatus.WAITING, GitStatus.STARTING):
                 session.git_status = GitStatus.STARTING
+                self._mark_protocol_starting_locked(session, protocol)
                 return session
-        return await self._reset_session_to_starting(session)
+        return await self._reset_session_to_starting(session, protocol)
 
     async def _reset_session_to_starting(
         self,
         session: GitInitializationSession,
+        protocol: int = 1,
     ) -> GitInitializationSession:
         if not _within_starting_recovery_window(session.created_at):
             raise BusinessConflictError("Git 状态不能回退到 starting")
@@ -594,6 +636,7 @@ class GitSessionStore:
             session.git_status = GitStatus.WAITING
             session.container_running.set()
             session.git_status = GitStatus.STARTING
+            self._mark_protocol_starting_locked(session, protocol)
             return session
 
     @staticmethod
@@ -759,6 +802,7 @@ class GitSessionStore:
                     session.created_at,
                     session.skip_git,
                     session.v2_starting_seen,
+                    session.v3_starting_seen,
                     session.v1_starting_seen,
                     session.v1_compat_waiting_pending,
                 )
@@ -785,6 +829,7 @@ class GitSessionStore:
                 session.created_at,
                 session.skip_git,
                 session.v2_starting_seen,
+                session.v3_starting_seen,
                 session.v1_starting_seen,
                 session.v1_compat_waiting_pending,
             )
@@ -797,6 +842,7 @@ class GitSessionStore:
         created_at: datetime,
         skip_git: bool,
         v2_starting_seen: bool,
+        v3_starting_seen: bool,
         v1_starting_seen: bool,
         v1_compat_waiting_pending: bool,
     ) -> None:
@@ -808,6 +854,7 @@ class GitSessionStore:
             created_at,
             skip_git,
             v2_starting_seen,
+            v3_starting_seen,
             v1_starting_seen,
             v1_compat_waiting_pending,
         )
