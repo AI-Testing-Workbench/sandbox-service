@@ -1121,6 +1121,7 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
         git_session = get_git_session_store().create_session(
             params.user_id,
             wait_for_container=True,
+            skip_git=params.skip_git,
         )
         service_id = git_session.service_id
         if service_id is None:
@@ -1213,6 +1214,7 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
                 resource_limits=await _resource_limits(params),
                 volumes=volumes,
                 enable_testagent_auto_start=params.enable_testagent_auto_start,
+                skip_git=params.skip_git,
             )
         except Exception as exc:
             try:
@@ -1253,6 +1255,7 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
         try:
             await _wait_for_container_running(opensandbox_client, container_id)
             get_git_session_store().mark_container_running(service_id)
+            await opensandbox_client.wait_for_ssh(container_id)
         except asyncio.CancelledError:
             await _cleanup_created_container(
                 container_id,
@@ -1276,7 +1279,7 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
                     await ContainerRepository(session).delete(container_id)
             except Exception:  # noqa: BLE001
                 logger.exception("容器未能启动且数据库记录清理失败: %s", container_id)
-            _raise_backend_service_error("等待容器运行", exc)
+            _raise_backend_service_error("等待容器运行或 SSH 就绪", exc)
 
         if params.skip_git:
             try:
@@ -1555,6 +1558,7 @@ def _sandbox_create_kwargs(
     resource_limits: dict[str, str],
     volumes: Optional[list[SandboxVolume]],
     enable_testagent_auto_start: bool = True,
+    skip_git: bool = False,
 ) -> dict[str, Any]:
     """Build common OpenSandbox metadata, environment, resources, and volumes."""
     env = {
@@ -1564,6 +1568,7 @@ def _sandbox_create_kwargs(
         "TESTAGENT_CLOUD_SERVICE_ID": service_id,
         "TESTAGENT_CLOUD_SERVICE_URL": settings.service_url,
         "TESTAGENT_AUTO_START": "1" if enable_testagent_auto_start else "0",
+        "TESTAGENT_CLOUD_SKIP_GIT": "1" if skip_git else "0",
         "TESTAGENT_CLOUD_GITEE_USER": gitee_user,
         "TESTAGENT_CLOUD_GITEE_REPOSITORY": gitee_repository,
         "TESTAGENT_CLOUD_GITEE_BRANCH": gitee_branch or "",
@@ -1711,6 +1716,7 @@ async def _create_and_register_container(
             raise ExternalDependencyError("绑定 Git 初始化会话失败") from exc
 
         created_at = _now_iso()
+        get_git_session_store().set_session_created_at(service_id, created_at)
         expiration_hours, weekend_extended = _creation_expiration_hours(created_at, expiration_hours)
         row = ContainerRow(
             container_id=container_id,
@@ -2107,12 +2113,16 @@ def _status_view_from_runtime(
     runtime: CachedRuntimeStatus,
 ) -> ContainerStatusView:
     runtime_status = runtime.runtime_status or runtime.status
-    business_status = resolve_container_status(row.git_fin_status, runtime_status)
+    projected_git_status = get_git_session_store().ordinary_git_projection(
+        row.service_id,
+        row.git_fin_status,
+    )
+    business_status = resolve_container_status(projected_git_status, runtime_status)
     return ContainerStatusView(
         container_id=row.container_id,
         service_id=row.service_id,
         status=business_status,
-        git_fin_status=get_public_git_fin_status(row.git_fin_status),
+        git_fin_status=get_public_git_fin_status(projected_git_status),
         container_type=row.container_type,
         endpoint=runtime.endpoint,
         api_url=(
@@ -2385,6 +2395,10 @@ def _stopped_status_view(row: ContainerRow) -> ContainerStatusView:
     from scheduler.lifecycle import get_cached_status
 
     cached_status = get_cached_status(row.container_id)
+    projected_git_status = get_git_session_store().ordinary_git_projection(
+        row.service_id,
+        row.git_fin_status,
+    )
     lifecycle_status = (
         ContainerStatus.PENDING
         if cached_status is ContainerStatus.PENDING
@@ -2393,7 +2407,7 @@ def _stopped_status_view(row: ContainerRow) -> ContainerStatusView:
     return ContainerStatusView(
         container_id=row.container_id,
         service_id=row.service_id,
-        status=resolve_container_status(row.git_fin_status, lifecycle_status),
+        status=resolve_container_status(projected_git_status, lifecycle_status),
         renew_count=row.renew_count,
         container_type=row.container_type,
         started_at=None,
@@ -2404,7 +2418,7 @@ def _stopped_status_view(row: ContainerRow) -> ContainerStatusView:
         api_token=row.api_token,
         gitee_user=row.gitee_user,
         gitee_repository=row.gitee_repository,
-        git_fin_status=get_public_git_fin_status(row.git_fin_status),
+        git_fin_status=get_public_git_fin_status(projected_git_status),
         auto_test_id=row.auto_test_id,
         source_business_id=row.source_business_id,
         task_type=row.task_type,
@@ -2990,6 +3004,12 @@ async def _rebuild_backend(
         discard_container_status(previous_container_id)
         if restore_data is not None:
             store.resume_suspended_session(service_id)
+        try:
+            await client.wait_for_ssh(new_container_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            _raise_backend_service_error("等待重建容器 SSH 就绪", exc)
         return new_container_id
 
 
@@ -3702,23 +3722,40 @@ async def _to_admin_view(
 ) -> AdminContainerView:
     cpu_usage: Optional[float] = None
     memory_usage: Optional[float] = None
+    endpoint: Optional[str] = None
     api_url: Optional[str] = None
     novnc_url: Optional[str] = None
+    started_at: Optional[str] = None
     # 有效期来自持久化业务字段，不能依赖运行时状态缓存。
     expires_at = add_hours_to_iso(row.created_at, row.expiration_hours)
     if row.deleted_at is not None:
         status = ContainerStatus.BUSINESS_DELETED
-        endpoint: Optional[str] = None
-        started_at: Optional[str] = None
     else:
-        runtime = runtime_view or await _get_admin_runtime(row)
-        status = runtime.status
-        endpoint = runtime.endpoint
-        api_url = runtime.api_url
-        novnc_url = runtime.novnc_url
-        started_at = runtime.started_at
-        cpu_usage = runtime.cpu_usage
-        memory_usage = runtime.memory_usage
+        projected_git_status = get_git_session_store().ordinary_git_projection(
+            row.service_id,
+            row.git_fin_status,
+        )
+        if runtime_view is not None:
+            status = runtime_view.status
+        else:
+            runtime = await _get_admin_runtime(row)
+            status = resolve_container_status(
+                projected_git_status,
+                runtime.status,
+            )
+            endpoint = runtime.endpoint
+            api_url = runtime.api_url
+            novnc_url = runtime.novnc_url
+            started_at = runtime.started_at
+            cpu_usage = runtime.cpu_usage
+            memory_usage = runtime.memory_usage
+        if runtime_view is not None:
+            endpoint = runtime_view.endpoint
+            api_url = runtime_view.api_url
+            novnc_url = runtime_view.novnc_url
+            started_at = runtime_view.started_at
+            cpu_usage = runtime_view.cpu_usage
+            memory_usage = runtime_view.memory_usage
 
     return AdminContainerView(
         container_id=row.container_id,
@@ -3736,7 +3773,12 @@ async def _to_admin_view(
         renew_count=row.renew_count,
         authorize_general_account=bool(row.authorize_general_account),
         status=status,
-        git_fin_status=get_public_git_fin_status(row.git_fin_status),
+        git_fin_status=get_public_git_fin_status(
+            get_git_session_store().ordinary_git_projection(
+                row.service_id,
+                row.git_fin_status,
+            )
+        ),
         endpoint=endpoint,
         api_url=api_url,
         novnc_url=novnc_url,

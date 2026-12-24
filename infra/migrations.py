@@ -41,7 +41,9 @@ def _alembic_config(engine: Engine) -> Config:
     # Use the dedicated synchronous migration URL, not alembic.ini's environment URL.
     config.set_main_option("script_location", str(_MIGRATIONS_PATH))
     config.set_main_option("prepend_sys_path", str(_PROJECT_ROOT))
-    config.set_main_option("sqlalchemy.url", engine.url.render_as_string(hide_password=False))
+    url = engine.url.render_as_string(hide_password=False)
+    # ConfigParser treats percent signs in URL-encoded paths and passwords as interpolation.
+    config.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
     return config
 
 
