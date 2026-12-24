@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import random
 import time
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -1040,8 +1041,36 @@ def _creation_expiration_hours(created_at: str, expiration_hours: int) -> tuple[
 # ---------------------------------------------------------------------------
 # 容器创建（T6.1 + T6.2）
 # ---------------------------------------------------------------------------
+
+
+class _RetryableSandboxCreateError(Exception):
+    """Internal signal used only for failed OpenSandbox create API calls."""
+
+    def __init__(self, cause: Exception) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
 # noinspection broad-exception
 async def create_container(params: CreateContainerParams) -> CreatedContainer:
+    """Create a new container with bounded retries for backend create failures."""
+    for attempt in range(3):
+        try:
+            return await _create_container_once(params)
+        except _RetryableSandboxCreateError as failure:
+            if attempt == 2:
+                logger.warning("OpenSandbox 创建失败，已耗尽 3 次尝试: user_id=%s", params.user_id)
+                _raise_backend_service_error("创建容器", failure.cause)
+            logger.warning(
+                "OpenSandbox 创建失败，将进行第 %s 次重试: user_id=%s",
+                attempt + 1,
+                params.user_id,
+            )
+            await asyncio.sleep(2.0 + random.uniform(0.0, 0.25))
+    raise AssertionError("unreachable")
+
+
+async def _create_container_once(params: CreateContainerParams) -> CreatedContainer:
     """创建并自动启动容器（v4 §11.1）。
 
     - 镜像：`params.image` 为空则使用**该容器类型**的默认镜像；默认镜像未配置抛 400 语义错误。
@@ -1306,6 +1335,7 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
                     prepared_volume_directories,
                     volume_client,
                 )
+                # noinspection broad-exception
                 try:
                     async with session_scope() as session:
                         await ContainerRepository(session).delete(container_id)
@@ -1701,7 +1731,7 @@ async def _create_and_register_container(
                 raise InvalidArgumentError(
                     "镜像不存在，请检查镜像字段或者默认镜像设置后再创建云端沙箱"
                 ) from exc
-            _raise_backend_service_error("创建容器", exc)
+            raise _RetryableSandboxCreateError(exc) from exc
 
         container_id = created.container_id
         try:
