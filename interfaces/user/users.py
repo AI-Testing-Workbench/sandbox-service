@@ -4,9 +4,12 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter
 
-from application import admin_users, container, robot, whitelist
+from application import container, robot, whitelist
+from application.blacklist import ensure_user_not_blacklisted
 from config import settings
 from interfaces.common import (
     GiteeUrlHistoryItem,
@@ -37,12 +40,15 @@ router = APIRouter(prefix="/user", tags=["用户 API"])
 )
 async def check_admin(request: AdminCheckRequest) -> AdminCheckResponse:
     """查询指定用户是否为管理员及其云端沙箱创建限制模式。"""
-    admin = await admin_users.is_admin(request.user_id)
-    limit = (
-        "none"
-        if admin or await whitelist.is_whitelisted(request.user_id)
-        else settings.container_create_limit_mode
+    ensure_user_not_blacklisted(request.user_id)
+    admin, personal_limit = await whitelist.get_creation_policy(request.user_id)
+    limit: Literal["user", "repository", "whitelist", "none"] = (
+        settings.container_create_limit_mode
     )
+    if admin:
+        limit = "none"
+    elif personal_limit is not None:
+        limit = "whitelist"
     return AdminCheckResponse(admin=admin, limit=limit)
 
 

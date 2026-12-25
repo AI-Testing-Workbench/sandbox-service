@@ -8,7 +8,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt
 
-from config import MAX_CONTAINER_EXPIRATION_HOURS, settings
+from config import Constants, MAX_CONTAINER_EXPIRATION_HOURS, settings
 from domain.models import ContainerType
 from interfaces.common import (
     ContainerCreateRequestBase,
@@ -29,6 +29,9 @@ __all__ = [
     "UserIdRequest",
     "UserIdsResponse",
     "UserMutationResponse",
+    "WhitelistUserCreateRequest",
+    "WhitelistUserLimitRequest",
+    "WhitelistUserResponse",
     "AdminCreateContainerRequest",
     "AdminCreateContainerResponse",
     "AdminContainerResponse",
@@ -113,6 +116,38 @@ class UserMutationResponse(BaseModel):
     """新增用户清单响应"""
 
     user_id: str = Field(description="用户 ID")
+
+
+class WhitelistUserCreateRequest(BaseModel):
+    """新增白名单用户"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: str = Field(min_length=1, description="用户 ID")
+    container_limit: StrictInt = Field(
+        default=Constants.WHITELIST_USER_DEFAULT_CONTAINER_LIMIT.value,
+        ge=0,
+        description="白名单用户可用的沙箱服务创建数目",
+    )
+
+
+class WhitelistUserLimitRequest(BaseModel):
+    """修改白名单用户"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: str = Field(min_length=1, description="用户 ID")
+    container_limit: StrictInt = Field(
+        ge=0,
+        description="白名单用户可用的沙箱服务创建数目",
+    )
+
+
+class WhitelistUserResponse(BaseModel):
+    """获取白名单用户"""
+
+    user_id: str = Field(description="用户 ID")
+    container_limit: int = Field(description="白名单用户可用的沙箱服务创建数目")
 
 
 _ADMIN_CREATE_EXAMPLE: dict[str, Any] = {

@@ -86,6 +86,8 @@ class Constants(Enum):
     DEFAULT_PAGE_SIZE = 20
     #: 同时创建/重建 OpenSandbox 后端的进程内并发上限
     CONTAINER_CREATE_CONCURRENCY_LIMIT = 15
+    #: 白名单用户默认可用的沙箱服务创建数目；0 表示无限制
+    WHITELIST_USER_DEFAULT_CONTAINER_LIMIT = 3
     #: OpenSandbox 状态列表分页的最大并发数
     OPENSANDBOX_STATUS_REFRESH_CONCURRENCY = 15
     #: 系统统一时区（UTC+8）

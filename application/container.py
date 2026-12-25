@@ -1983,7 +1983,7 @@ async def _check_creation_limits(
     *,
     reserve: bool = False,
 ) -> Optional[_CreationQuotaReservation]:
-    """创建限制（v4 §11.2）：白名单跳过；模式限制 + 全局数量限制。
+    """创建限制：管理员豁免，显式白名单可用个人额度兜底。
 
     计数口径：`running`/`pending` 计入、`stopped`/`business_deleted` 不计；
     当前以「非业务删除记录」计数（业务过期会先置 deleted_at 再停容器），
@@ -1991,8 +1991,9 @@ async def _check_creation_limits(
     `user_id + (gitee_user, gitee_repository)` 区分仓库。
     数量/模式限制均按具体容器类型分别计数；共用默认镜像的 TestAgent 类型
     仍分别占用配额。全局数量上限跨类型汇总，排除管理员和显式白名单用户的容器。
+    显式白名单仅在普通创建检查失败时按该用户跨类型的活跃记录数兜底，且不预留普通共享配额。
     """
-    from application.whitelist import is_whitelisted
+    from application.whitelist import get_creation_policy
 
     async with _creation_reservation_lock:
         for reservation_id, entry in tuple(_creation_reservations.items()):
@@ -2002,30 +2003,43 @@ async def _check_creation_limits(
                 await repo.get(entry.pending_container_id)
                 _creation_reservations.pop(reservation_id, None)
 
-        if await is_whitelisted(user_id):
+        is_admin, personal_limit = await get_creation_policy(user_id)
+        if is_admin:
             return None
 
-        mode = settings.container_create_limit_mode
-        if mode == "user":
-            if await repo.count_active(user_id=user_id, container_type=container_type.value) >= 1:
-                raise LimitReachedError("当前不允许同一用户创建多个同类型云端沙箱")
-        elif mode == "repository":
-            if await repo.count_active(
-                user_id=user_id,
-                gitee_repository=gitee_repository,
-                gitee_user=gitee_user,
-                container_type=container_type.value,
-            ) >= 1:
-                raise LimitReachedError("当前不允许同一用户为单个仓库创建多个同类型云端沙箱")
-        else:
-            raise BusinessConflictError(f"不支持的创建限制模式: {mode}")
+        try:
+            mode = settings.container_create_limit_mode
+            if mode == "user":
+                if await repo.count_active(
+                    user_id=user_id,
+                    container_type=container_type.value,
+                ) >= 1:
+                    raise LimitReachedError("当前不允许同一用户创建多个同类型云端沙箱")
+            elif mode == "repository":
+                if await repo.count_active(
+                    user_id=user_id,
+                    gitee_repository=gitee_repository,
+                    gitee_user=gitee_user,
+                    container_type=container_type.value,
+                ) >= 1:
+                    raise LimitReachedError(
+                        "当前不允许同一用户为单个仓库创建多个同类型云端沙箱"
+                    )
+            else:
+                raise BusinessConflictError(f"不支持的创建限制模式: {mode}")
 
-        limit = await _cfg_count_limit()
-        reserved = len(_creation_reservations)
-        if 0 < limit <= await repo.count_active_quota_containers() + reserved:
-            raise LimitReachedError("可用云端沙箱数量已达到上限")
+            limit = await _cfg_count_limit()
+            reserved = len(_creation_reservations)
+            if 0 < limit <= await repo.count_active_quota_containers() + reserved:
+                raise LimitReachedError("可用云端沙箱数量已达到上限")
+        except LimitReachedError:
+            if personal_limit is None:
+                raise
+            if 0 < personal_limit <= await repo.count_active(user_id=user_id):
+                raise
+            return None
 
-        if not reserve:
+        if not reserve or personal_limit is not None:
             return None
         reservation_id = uuid.uuid4().hex
         _creation_reservations[reservation_id] = _CreationReservationEntry(user_id)

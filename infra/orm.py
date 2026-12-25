@@ -153,8 +153,20 @@ class WhitelistUserRow(Base):
     """`whitelist_users` 白名单用户表（v4 §6.2.3）。"""
 
     __tablename__ = "whitelist_users"
+    __table_args__ = (
+        CheckConstraint(
+            "container_limit >= 0",
+            name="ck_whitelist_users_container_limit_nonnegative",
+        ),
+    )
 
     user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    container_limit: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=3,
+        server_default="3",
+    )
 
 
 class AdminUserRow(Base):

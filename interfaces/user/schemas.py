@@ -168,6 +168,6 @@ class AdminCheckResponse(BaseModel):
     """用户管理员身份及云端沙箱创建限制查询响应"""
 
     admin: bool = Field(description="是否为管理员")
-    limit: Literal["user", "repository", "none"] = Field(
+    limit: Literal["user", "repository", "whitelist", "none"] = Field(
         description="云端沙箱创建限制模式"
     )

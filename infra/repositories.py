@@ -477,13 +477,20 @@ class WhitelistUserRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    def add(self, user_id: str) -> bool:
+    def add(
+        self,
+        user_id: str,
+        container_limit: int = Constants.WHITELIST_USER_DEFAULT_CONTAINER_LIMIT.value,
+    ) -> bool:
         """新增白名单用户；本 Session 已有该用户时返回 False。"""
+        self._validate_container_limit(container_limit)
         if self._pending_contains(user_id) or _identity_contains(
             self._session, WhitelistUserRow, user_id
         ):
             return False
-        self._session.add(WhitelistUserRow(user_id=user_id))
+        self._session.add(
+            WhitelistUserRow(user_id=user_id, container_limit=container_limit)
+        )
         return True
 
     async def get(self, user_id: str) -> Optional[WhitelistUserRow]:
@@ -502,6 +509,24 @@ class WhitelistUserRepository:
         row = await self.get(user_id)
         if row is not None:
             await self._session.delete(row)
+
+    async def set_container_limit(self, user_id: str, container_limit: int) -> bool:
+        """Update one explicit whitelist user's personal quota."""
+        self._validate_container_limit(container_limit)
+        row = await self.get(user_id)
+        if row is None:
+            return False
+        row.container_limit = container_limit
+        return True
+
+    @staticmethod
+    def _validate_container_limit(container_limit: int) -> None:
+        if (
+            isinstance(container_limit, bool)
+            or not isinstance(container_limit, int)
+            or container_limit < 0
+        ):
+            raise ValueError("whitelist container_limit must be a non-negative integer")
 
     async def list_all(self) -> list[WhitelistUserRow]:
         return list(await self._session.scalars(select(WhitelistUserRow)))

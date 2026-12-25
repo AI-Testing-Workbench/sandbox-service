@@ -8,7 +8,14 @@ from fastapi import APIRouter, Depends, Response
 
 from application import admin_users, whitelist
 from domain.errors import BusinessConflictError
-from interfaces.admin.schemas import UserIdRequest, UserIdsResponse, UserMutationResponse
+from interfaces.admin.schemas import (
+    UserIdRequest,
+    UserIdsResponse,
+    UserMutationResponse,
+    WhitelistUserCreateRequest,
+    WhitelistUserLimitRequest,
+    WhitelistUserResponse,
+)
 from interfaces.admin.auth import require_admin_access
 from interfaces.common import admin_router_responses, api_responses
 
@@ -25,28 +32,53 @@ router = APIRouter(
 )
 
 
-# 白名单接口顺序：增加、获取、删除
+# 白名单接口顺序：增加、获取、额度更新、删除
 @router.post(
     "/whitelist-users",
-    response_model=UserMutationResponse,
+    response_model=WhitelistUserResponse,
     status_code=200,
-    responses=api_responses("成功", 200, 409),
+    responses=api_responses("成功", 200, 400, 409),
 )
-async def add_whitelist_user(request: UserIdRequest) -> UserMutationResponse:
+async def add_whitelist_user(
+    request: WhitelistUserCreateRequest,
+) -> WhitelistUserResponse:
     """新增白名单用户。"""
-    if not await whitelist.add_user(request.user_id):
+    if not await whitelist.add_user(request.user_id, request.container_limit):
         raise BusinessConflictError("用户已在白名单中")
-    return UserMutationResponse(user_id=request.user_id)
+    return WhitelistUserResponse(
+        user_id=request.user_id,
+        container_limit=request.container_limit,
+    )
 
 
 @router.get(
     "/whitelist-users",
-    response_model=UserIdsResponse,
+    response_model=list[WhitelistUserResponse],
     responses=api_responses("成功", 200),
 )
-async def list_whitelist_users() -> UserIdsResponse:
+async def list_whitelist_users() -> list[WhitelistUserResponse]:
     """获取白名单用户。"""
-    return UserIdsResponse(user_ids=await whitelist.list_users())
+    return [
+        WhitelistUserResponse(user_id=user_id, container_limit=container_limit)
+        for user_id, container_limit in await whitelist.list_users_with_limits()
+    ]
+
+
+@router.post(
+    "/whitelist-users/limit",
+    response_model=WhitelistUserResponse,
+    status_code=200,
+    responses=api_responses("成功", 200, 400, 404),
+)
+async def set_whitelist_user_limit(
+    request: WhitelistUserLimitRequest,
+) -> WhitelistUserResponse:
+    """修改白名单用户。"""
+    await whitelist.set_container_limit(request.user_id, request.container_limit)
+    return WhitelistUserResponse(
+        user_id=request.user_id,
+        container_limit=request.container_limit,
+    )
 
 
 @router.post(
