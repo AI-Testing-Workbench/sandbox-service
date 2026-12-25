@@ -71,6 +71,8 @@ _OPENAPI_PROPERTY_ORDERS = {
         "expiration_hours",
         "cpu",
         "memory",
+        "cpu_r",
+        "memory_r",
         "skip_git",
         "enable_testagent_auto_start",
     ),

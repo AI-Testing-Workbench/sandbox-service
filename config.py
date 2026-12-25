@@ -37,6 +37,7 @@ __all__ = [
     "get_container_count_limit",
     "set_container_count_limit",
     "get_container_resource_limits",
+    "get_container_resources",
     "set_container_resource_limits",
     "get_delete_failed_container",
     "set_delete_failed_container",
@@ -431,6 +432,8 @@ SETTINGS_KEY_DEFAULT_IMAGE_AUTOTEST_CLOUD = "default_image_autotest_cloud"
 SETTINGS_KEY_CONTAINER_COUNT_LIMIT = "container_count_limit"
 SETTINGS_KEY_CONTAINER_CPU_LIMIT = "container_cpu_limit"
 SETTINGS_KEY_CONTAINER_MEMORY_LIMIT = "container_memory_limit"
+SETTINGS_KEY_CONTAINER_CPU_REQUEST = "container_cpu_request"
+SETTINGS_KEY_CONTAINER_MEMORY_REQUEST = "container_memory_request"
 SETTINGS_KEY_DELETE_FAILED_CONTAINER = "delete_failed_container"
 SETTINGS_KEY_RENEW_TIME = "renew_time"
 SETTINGS_KEY_RENEW_MAX = "renew_max"
@@ -499,11 +502,13 @@ async def set_container_count_limit(value: int) -> None:
         await repo.set(SETTINGS_KEY_CONTAINER_COUNT_LIMIT, str(int(value)))
 
 
-async def get_container_resource_limits() -> tuple[float, int]:
-    """读取容器 CPU/内存限制；数据库未设置时返回环境变量默认值。"""
+async def get_container_resources() -> tuple[float, int, float, int]:
+    """读取容器 CPU/内存 limit 与 request；旧设置缺 request 时回退到 limit。"""
     async with _settings_scope() as repo:
         cpu_row = await repo.get(SETTINGS_KEY_CONTAINER_CPU_LIMIT)
         memory_row = await repo.get(SETTINGS_KEY_CONTAINER_MEMORY_LIMIT)
+        cpu_request_row = await repo.get(SETTINGS_KEY_CONTAINER_CPU_REQUEST)
+        memory_request_row = await repo.get(SETTINGS_KEY_CONTAINER_MEMORY_REQUEST)
 
     if cpu_row is None:
         cpu = settings.container_default_cpu
@@ -511,9 +516,9 @@ async def get_container_resource_limits() -> tuple[float, int]:
         try:
             cpu = float(cpu_row.value)
         except ValueError:
-            raise ConfigError(f"数据库中的容器 CPU 限制非法: {cpu_row.value!r}")
+            raise ConfigError(f"数据库中的容器 CPU 最大限制非法: {cpu_row.value!r}")
         if not math.isfinite(cpu) or cpu <= 0:
-            raise ConfigError(f"数据库中的容器 CPU 限制非法: {cpu_row.value!r}")
+            raise ConfigError(f"数据库中的容器 CPU 最大限制非法: {cpu_row.value!r}")
 
     if memory_row is None:
         memory = settings.container_default_memory
@@ -521,27 +526,93 @@ async def get_container_resource_limits() -> tuple[float, int]:
         try:
             memory = int(memory_row.value)
         except ValueError:
-            raise ConfigError(f"数据库中的容器内存限制非法: {memory_row.value!r}")
+            raise ConfigError(f"数据库中的容器内存最大限制非法: {memory_row.value!r}")
         if memory <= 0:
-            raise ConfigError(f"数据库中的容器内存限制非法: {memory_row.value!r}")
+            raise ConfigError(f"数据库中的容器内存最大限制非法: {memory_row.value!r}")
 
+    if cpu_request_row is None:
+        cpu_request = cpu
+    else:
+        try:
+            cpu_request = float(cpu_request_row.value)
+        except ValueError:
+            raise ConfigError(
+                f"数据库中的容器 CPU 建议分配限制非法: {cpu_request_row.value!r}"
+            )
+        if not math.isfinite(cpu_request) or cpu_request <= 0:
+            raise ConfigError(
+                f"数据库中的容器 CPU 建议分配限制非法: {cpu_request_row.value!r}"
+            )
+
+    if memory_request_row is None:
+        memory_request = memory
+    else:
+        try:
+            memory_request = int(memory_request_row.value)
+        except ValueError:
+            raise ConfigError(
+                f"数据库中的容器内存建议分配限制非法: {memory_request_row.value!r}"
+            )
+        if memory_request <= 0:
+            raise ConfigError(
+                f"数据库中的容器内存建议分配限制非法: {memory_request_row.value!r}"
+            )
+
+    if cpu_request > cpu:
+        raise ConfigError("数据库中的容器 CPU 建议分配数值不得大于最大限制数值")
+    if memory_request > memory:
+        raise ConfigError("数据库中的容器内存建议分配数值不得大于最大限制数值")
+
+    return cpu, memory, cpu_request, memory_request
+
+
+async def get_container_resource_limits() -> tuple[float, int]:
+    """读取容器 CPU/内存 limit；数据库未设置时返回环境变量默认值。"""
+    cpu, memory, _, _ = await get_container_resources()
     return cpu, memory
 
 
-async def set_container_resource_limits(cpu: float, memory: int) -> None:
-    """设置容器 CPU/内存限制。"""
+async def set_container_resource_limits(
+    cpu: float,
+    memory: int,
+    *,
+    cpu_r: Optional[float] = None,
+    memory_r: Optional[int] = None,
+) -> None:
+    """在一个事务中设置 CPU/内存 limit 和 request。"""
     if (
         isinstance(cpu, bool)
         or not isinstance(cpu, (int, float))
         or not math.isfinite(cpu)
         or cpu <= 0
     ):
-        raise ConfigError("容器 CPU 限制必须为正数")
+        raise ConfigError("容器 CPU 最大限制必须为正数")
     if isinstance(memory, bool) or not isinstance(memory, int) or memory <= 0:
-        raise ConfigError("容器内存限制必须为正整数")
+        raise ConfigError("容器内存最大限制必须为正整数")
+    if cpu_r is None:
+        cpu_r = cpu
+    if memory_r is None:
+        memory_r = memory
+    if (
+        isinstance(cpu_r, bool)
+        or not isinstance(cpu_r, (int, float))
+        or not math.isfinite(cpu_r)
+        or cpu_r <= 0
+        or cpu_r > cpu
+    ):
+        raise ConfigError("容器 CPU 建议分配数值必须为正数且不得大于最大限制数值")
+    if (
+        isinstance(memory_r, bool)
+        or not isinstance(memory_r, int)
+        or memory_r <= 0
+        or memory_r > memory
+    ):
+        raise ConfigError("容器内存 建议分配数值必须为正整数且不得大于最大限制数值")
     async with _settings_scope() as repo:
         await repo.set(SETTINGS_KEY_CONTAINER_CPU_LIMIT, format(cpu, "g"))
         await repo.set(SETTINGS_KEY_CONTAINER_MEMORY_LIMIT, str(memory))
+        await repo.set(SETTINGS_KEY_CONTAINER_CPU_REQUEST, format(cpu_r, "g"))
+        await repo.set(SETTINGS_KEY_CONTAINER_MEMORY_REQUEST, str(memory_r))
 
 
 async def get_delete_failed_container() -> bool:

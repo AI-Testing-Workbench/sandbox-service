@@ -68,6 +68,7 @@ __all__ = [
 
 #: 默认资源限额（服务端创建沙箱必需 `resourceLimits` 字段）
 _DEFAULT_RESOURCE_LIMITS: dict[str, str] = {"cpu": "1", "memory": "1Gi"}
+_DEFAULT_RESOURCE_REQUESTS: dict[str, str] = {"cpu": "1", "memory": "1Gi"}
 _SANDBOX_LIST_PAGE_SIZE = 100
 _METRICS_TIMEOUT_SECONDS = 2.0
 _SSH_READY_TIMEOUT_SECONDS = 120.0
@@ -158,13 +159,14 @@ class OpenSandboxClient:
         metadata: Optional[dict[str, str]] = None,
         skip_health_check: bool = True,
         resource_limits: Optional[dict[str, str]] = None,
+        resource_requests: Optional[dict[str, str]] = None,
         volumes: Optional[list[SandboxVolume]] = None,
     ) -> CreatedSandbox:
         """创建并自动启动容器（v4 §11.1）；`timeout=None` 表示生命周期由本服务管理。
 
-        服务端要求 `resourceLimits`（cpu/memory），本服务将用户输入的无单位 CPU 核数与以 Gi
-        为单位的内存整数转换为 Kubernetes 风格字符串（例如 `0.5` → `"0.5"`、`2` → `"2Gi"`）。
-        默认值为 `{"cpu": "1", "memory": "1Gi"}`；调用方传入部分覆盖时保留另一项默认值。
+        `resource_limits` 映射为 SDK `resource`，`resource_requests` 映射为
+        `resource_requests`；CPU 使用无单位核心字符串，内存使用 `Gi` 字符串。
+        两者均默认 `{"cpu": "1", "memory": "1Gi"}`，部分覆盖保留另一项默认值。
         """
         payload = {"name": name}
         if metadata:
@@ -174,6 +176,10 @@ class OpenSandboxClient:
                 "env": env,
                 "metadata": payload,
                 "resource": {**_DEFAULT_RESOURCE_LIMITS, **(resource_limits or {})},
+                "resource_requests": {
+                    **_DEFAULT_RESOURCE_REQUESTS,
+                    **(resource_requests or {}),
+                },
                 "timeout": None,
                 "connection_config": self._config,
                 "skip_health_check": skip_health_check,

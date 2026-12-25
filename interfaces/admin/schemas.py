@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt
 
 from config import MAX_CONTAINER_EXPIRATION_HOURS, settings
 from domain.models import ContainerType
@@ -130,6 +130,8 @@ _ADMIN_CREATE_EXAMPLE: dict[str, Any] = {
     "authorize_general_account": False,
     "cpu": 1,
     "memory": 1,
+    "cpu_r": 1,
+    "memory_r": 1,
 }
 _ADMIN_CREATE_SCHEMA_EXTRA: dict[str, Any] = {
     "examples": [
@@ -174,8 +176,10 @@ class AdminCreateContainerRequest(ContainerCreateRequestBase):
         le=MAX_CONTAINER_EXPIRATION_HOURS,
         description="云端沙箱创建后的剩余过期时间，0 表示永不过期",
     )
-    cpu: Optional[float] = Field(default=None, gt=0, description="CPU 核数")
-    memory: Optional[int] = Field(default=None, gt=0, description="内存大小，单位 Gi")
+    cpu: Optional[float] = Field(default=None, gt=0, description="CPU 最大限制核数")
+    memory: Optional[int] = Field(default=None, gt=0, description="内存最大限制大小，单位 Gi")
+    cpu_r: Optional[StrictFloat] = Field(default=None, gt=0, description="CPU 建议分配核数")
+    memory_r: Optional[StrictInt] = Field(default=None, gt=0, description="内存建议分配大小，单位 Gi")
 
 
 class AdminContainerResponse(ContainerRuntimeResponse):
@@ -293,8 +297,18 @@ class ContainerLimitRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     container_limit: int = Field(ge=0, description="云端沙箱数量上限，0 表示取消数量限制")
-    cpu: float = Field(gt=0, description="全部云端沙箱 CPU 限制，单位为核数")
-    memory: int = Field(gt=0, description="全部云端沙箱内存限制，单位为 Gi")
+    cpu: float = Field(gt=0, description="全部云端沙箱 CPU 最大限制，单位为核数")
+    memory: int = Field(gt=0, description="全部云端沙箱内存最大限制，单位为 Gi")
+    cpu_r: Optional[StrictFloat] = Field(
+        default=None,
+        gt=0,
+        description="全部云端沙箱 CPU 建议分配数值，单位为核数",
+    )
+    memory_r: Optional[StrictInt] = Field(
+        default=None,
+        gt=0,
+        description="全部云端沙箱内存建议分配数值，单位为 Gi",
+    )
     delete_failed_container: StrictBool = Field(
         default=True,
         description="自动删除码云创建失败的容器",
@@ -305,8 +319,10 @@ class ContainerLimitResponse(BaseModel):
     """云端沙箱数量及资源限制响应"""
 
     container_limit: int = Field(description="当前云端沙箱数量限制")
-    cpu: float = Field(description="全部云端沙箱 CPU 限制，单位为核数")
-    memory: int = Field(description="全部云端沙箱内存限制，单位为 Gi")
+    cpu: float = Field(description="全部云端沙箱 CPU 最大限制，单位为核数")
+    memory: int = Field(description="全部云端沙箱内存最大限制，单位为 Gi")
+    cpu_r: float = Field(description="全部云端沙箱 CPU 建议分配数值，单位为核数")
+    memory_r: int = Field(description="全部云端沙箱内存 建议分配数值，单位为 Gi")
     delete_failed_container: bool = Field(description="自动删除码云创建失败的容器")
 
 

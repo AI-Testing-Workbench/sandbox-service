@@ -61,7 +61,7 @@ from application.volume_storage import (
 from config import Constants, MAX_CONTAINER_EXPIRATION_HOURS, settings
 from config import get_container_count_limit as _cfg_count_limit
 from config import get_default_image as _cfg_default_image
-from config import get_container_resource_limits as _cfg_resource_limits
+from config import get_container_resources as _cfg_resources
 from config import set_container_count_limit as _cfg_set_count_limit
 from config import set_container_resource_limits as _cfg_set_resource_limits
 from config import get_delete_failed_container as _cfg_get_delete_failed_container
@@ -805,10 +805,14 @@ class CreateContainerParams:
     gitee_url: Optional[str] = ""
     authorize_general_account: Optional[bool] = None
     expiration_hours: Optional[int] = None
-    #: CPU 核数，无单位，例如 0.5 / 1
+    #: CPU 最大限制核数，无单位，例如 0.5 / 1
     cpu: Optional[float] = None
-    #: 内存大小，单位固定 Gi，例如 1 / 2
+    #: 内存最大限制大小，单位固定 Gi，例如 1 / 2
     memory: Optional[int] = None
+    #: CPU 建议分配核数，无单位，例如 0.5 / 1
+    cpu_r: Optional[float] = None
+    #: 内存建议分配大小，单位固定 Gi，例如 1 / 2
+    memory_r: Optional[int] = None
     #: 容器具体运行类型，省略时使用仅 SSH 的 testagent_cloud。
     container_type: ContainerType = ContainerType.TESTAGENT_CLOUD
     auto_test_id: Optional[str] = None
@@ -840,6 +844,7 @@ class _ContainerReplacementPlan:
     authorize_general_account: bool
     enable_testagent_auto_start: bool
     resource_limits: dict[str, str]
+    resource_requests: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -948,6 +953,8 @@ class ContainerLimitView:
     container_limit: int
     cpu: float
     memory: int
+    cpu_r: float
+    memory_r: int
     delete_failed_container: bool
 
 
@@ -1124,6 +1131,7 @@ async def _create_container_once(params: CreateContainerParams) -> CreatedContai
         )
         _validate_required(params)
     _validate_autotest_fields(params)
+    resource_limits, resource_requests = await _resource_settings(params)
     gitee_url = _normalise_optional_gitee_value(params.gitee_url)
     gitee_user = _normalise_optional_gitee_value(params.gitee_user)
     gitee_repository = _normalise_optional_gitee_value(params.gitee_repository)
@@ -1240,7 +1248,8 @@ async def _create_container_once(params: CreateContainerParams) -> CreatedContai
                 gitee_branch=params.gitee_branch,
                 gitee_url=gitee_url,
                 authorize_general_account=params.authorize_general_account is True,
-                resource_limits=await _resource_limits(params),
+                resource_limits=resource_limits,
+                resource_requests=resource_requests,
                 volumes=volumes,
                 enable_testagent_auto_start=params.enable_testagent_auto_start,
                 skip_git=params.skip_git,
@@ -1560,7 +1569,7 @@ async def _prepare_container_replacement(
     image = await _resolve_image(resolved_params)
     if not await image_service.check_image_pushed(image):
         raise ExternalDependencyError("目标镜像尚未推送")
-    resource_limits = await _resource_limits(resolved_params)
+    resource_limits, resource_requests = await _resource_settings(resolved_params)
     return _ContainerReplacementPlan(
         previous_container_id=previous_container_id,
         container_type=container_type_value,
@@ -1571,6 +1580,7 @@ async def _prepare_container_replacement(
         authorize_general_account=authorize_general_account,
         enable_testagent_auto_start=params.enable_testagent_auto_start,
         resource_limits=resource_limits,
+        resource_requests=resource_requests,
     )
 
 
@@ -1587,6 +1597,7 @@ def _sandbox_create_kwargs(
     authorize_general_account: bool,
     resource_limits: dict[str, str],
     volumes: Optional[list[SandboxVolume]],
+    resource_requests: Optional[dict[str, str]] = None,
     enable_testagent_auto_start: bool = True,
     skip_git: bool = False,
 ) -> dict[str, Any]:
@@ -1622,6 +1633,8 @@ def _sandbox_create_kwargs(
         },
         "resource_limits": resource_limits,
     }
+    if resource_requests is not None:
+        create_kwargs["resource_requests"] = resource_requests
     if volumes is not None:
         create_kwargs["volumes"] = volumes
     return create_kwargs
@@ -1884,6 +1897,19 @@ def _validate_resource_overrides(params: CreateContainerParams) -> None:
         or params.memory <= 0
     ):
         raise InvalidArgumentError("memory 必须为正整数")
+    if params.cpu_r is not None and (
+        isinstance(params.cpu_r, bool)
+        or not isinstance(params.cpu_r, (int, float))
+        or not math.isfinite(params.cpu_r)
+        or params.cpu_r <= 0
+    ):
+        raise InvalidArgumentError("cpu_r 必须为正数")
+    if params.memory_r is not None and (
+        isinstance(params.memory_r, bool)
+        or not isinstance(params.memory_r, int)
+        or params.memory_r <= 0
+    ):
+        raise InvalidArgumentError("memory_r 必须为正整数")
 
 
 def _validate_autotest_fields(params: CreateContainerParams) -> None:
@@ -1921,13 +1947,31 @@ def _normalise_optional_gitee_value(value: Optional[str]) -> str:
     return value
 
 
-async def _resource_limits(params: CreateContainerParams) -> dict[str, str]:
-    """解析最终资源值；调用方未覆盖时使用 limit 配置。"""
-    default_cpu, default_memory = await _cfg_resource_limits()
+async def _resource_settings(
+    params: CreateContainerParams,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Resolve per-container limits and requests without inheriting source values."""
+    default_cpu, default_memory, default_cpu_r, default_memory_r = await _cfg_resources()
     cpu = params.cpu if params.cpu is not None else default_cpu
     memory = params.memory if params.memory is not None else default_memory
-    limits: dict[str, str] = {"cpu": format(cpu, "g"), "memory": f"{memory}Gi"}
-    return limits
+
+    cpu_r_explicit = "cpu_r" in params.explicit_fields or params.cpu_r is not None
+    memory_r_explicit = "memory_r" in params.explicit_fields or params.memory_r is not None
+    if cpu_r_explicit and params.cpu_r is None:
+        raise InvalidArgumentError("cpu_r 必须为正数")
+    if memory_r_explicit and params.memory_r is None:
+        raise InvalidArgumentError("memory_r 必须为正整数")
+
+    cpu_r = params.cpu_r if cpu_r_explicit else min(default_cpu_r, cpu)
+    memory_r = params.memory_r if memory_r_explicit else min(default_memory_r, memory)
+    if cpu_r is None or cpu_r > cpu:
+        raise InvalidArgumentError("cpu_r 不得大于 cpu")
+    if memory_r is None or memory_r > memory:
+        raise InvalidArgumentError("memory_r 不得大于 memory")
+
+    limits = {"cpu": format(cpu, "g"), "memory": f"{memory}Gi"}
+    requests = {"cpu": format(cpu_r, "g"), "memory": f"{memory_r}Gi"}
+    return limits, requests
 
 
 async def _check_creation_limits(
@@ -2918,10 +2962,15 @@ async def _rebuild_backend(
 
         name = uuid.uuid4().hex[:12]
         if replacement is None:
-            cpu, memory = await _cfg_resource_limits()
+            cpu, memory, cpu_r, memory_r = await _cfg_resources()
             resource_limits = {"cpu": format(cpu, "g"), "memory": f"{memory}Gi"}
+            resource_requests = {
+                "cpu": format(cpu_r, "g"),
+                "memory": f"{memory_r}Gi",
+            }
         else:
             resource_limits = replacement.resource_limits
+            resource_requests = replacement.resource_requests
         volumes: Optional[list[SandboxVolume]] = None
         if settings.filebrowser_enabled:
             plan = build_volume_path_plan(user_id, service_id)
@@ -2937,6 +2986,7 @@ async def _rebuild_backend(
             gitee_url=git_url,
             authorize_general_account=authorize_general_account,
             resource_limits=resource_limits,
+            resource_requests=resource_requests,
             volumes=volumes,
             enable_testagent_auto_start=(
                 replacement.enable_testagent_auto_start if replacement is not None else True
@@ -3436,11 +3486,13 @@ async def get_admin_container(service_id: str) -> AdminContainerView:
 
 async def get_container_limit() -> ContainerLimitView:
     """读取容器数量及资源限制配置。"""
-    cpu, memory = await _cfg_resource_limits()
+    cpu, memory, cpu_r, memory_r = await _cfg_resources()
     return ContainerLimitView(
         container_limit=await _cfg_count_limit(),
         cpu=cpu,
         memory=memory,
+        cpu_r=cpu_r,
+        memory_r=memory_r,
         delete_failed_container=await _cfg_get_delete_failed_container(),
     )
 
@@ -3450,6 +3502,8 @@ async def set_container_limit(
     *,
     cpu: float,
     memory: int,
+    cpu_r: Optional[float] = None,
+    memory_r: Optional[int] = None,
     delete_failed_container: Optional[bool] = None,
 ) -> ContainerLimitView:
     """设置容器数量及资源限制并返回最新限制视图。"""
@@ -3472,10 +3526,29 @@ async def set_container_limit(
         or memory <= 0
     ):
         raise InvalidArgumentError("memory 必须为正整数")
+    if cpu_r is None:
+        cpu_r = cpu
+    if memory_r is None:
+        memory_r = memory
+    if (
+        isinstance(cpu_r, bool)
+        or not isinstance(cpu_r, (int, float))
+        or not math.isfinite(cpu_r)
+        or cpu_r <= 0
+        or cpu_r > cpu
+    ):
+        raise InvalidArgumentError("cpu_r 必须为正数且不得大于 cpu")
+    if (
+        isinstance(memory_r, bool)
+        or not isinstance(memory_r, int)
+        or memory_r <= 0
+        or memory_r > memory
+    ):
+        raise InvalidArgumentError("memory_r 必须为正整数且不得大于 memory")
     if delete_failed_container is not None and not isinstance(delete_failed_container, bool):
         raise InvalidArgumentError("delete_failed_container 必须为布尔值")
     await _cfg_set_count_limit(container_limit)
-    await _cfg_set_resource_limits(cpu, memory)
+    await _cfg_set_resource_limits(cpu, memory, cpu_r=cpu_r, memory_r=memory_r)
     if delete_failed_container is not None:
         async with _lifecycle_policy_lock:
             await _cfg_set_delete_failed_container(delete_failed_container)

@@ -84,6 +84,8 @@ async def create_container(request: AdminCreateContainerRequest) -> AdminCreateC
         authorize_general_account=request.authorize_general_account,
         cpu=request.cpu,
         memory=request.memory,
+        cpu_r=request.cpu_r,
+        memory_r=request.memory_r,
     )
     if request.replace:
         created = await container_service.replace_container(request.replace, params)
@@ -133,6 +135,10 @@ async def get_container_limit() -> ContainerLimitResponse:
 )
 async def set_container_limit(request: ContainerLimitRequest) -> ContainerLimitResponse:
     """设置云端沙箱数量、资源和失败容器自动删除配置。"""
+    if "cpu_r" in request.model_fields_set and request.cpu_r is None:
+        raise InvalidArgumentError("cpu_r 必须为正数")
+    if "memory_r" in request.model_fields_set and request.memory_r is None:
+        raise InvalidArgumentError("memory_r 必须为正整数")
     delete_failed_container = (
         request.delete_failed_container
         if "delete_failed_container" in request.model_fields_set
@@ -143,6 +149,8 @@ async def set_container_limit(request: ContainerLimitRequest) -> ContainerLimitR
             request.container_limit,
             cpu=request.cpu,
             memory=request.memory,
+            cpu_r=request.cpu_r,
+            memory_r=request.memory_r,
             delete_failed_container=delete_failed_container,
         )
     )
@@ -309,5 +317,7 @@ def _limit_response(view: container_service.ContainerLimitView) -> ContainerLimi
         container_limit=view.container_limit,
         cpu=view.cpu,
         memory=view.memory,
+        cpu_r=view.cpu_r,
+        memory_r=view.memory_r,
         delete_failed_container=view.delete_failed_container,
     )
