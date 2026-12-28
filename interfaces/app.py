@@ -32,6 +32,7 @@ from infra.db import dispose_db, init_db, session_scope
 from infra.repositories import ContainerRepository
 from interfaces.admin.containers import router as admin_container_router
 from interfaces.admin.images import router as admin_image_router
+from interfaces.admin.maintenance import router as admin_maintenance_router
 from interfaces.admin.state import router as admin_state_router
 from interfaces.admin.users import router as admin_user_router
 from interfaces.data import router as data_router
@@ -145,6 +146,28 @@ _OPENAPI_PROPERTY_ORDERS = {
         "gitee_branch",
         "git_fin_status",
     ),
+    "MaintenanceCreateRequest": (
+        "type",
+        "enabled",
+        "template",
+        "scope",
+        "announcement",
+    ),
+    "MaintenanceUpdateRequest": (
+        "type",
+        "enabled",
+        "template",
+        "scope",
+        "announcement",
+    ),
+    "MaintenanceResponse": (
+        "id",
+        "type",
+        "enabled",
+        "template",
+        "scope",
+        "announcement",
+    ),
 }
 
 
@@ -199,6 +222,9 @@ async def _initialize_service(app: FastAPI) -> None:
         phase_started = time.monotonic()
         await init_db()
         app.state.database_initialized = True
+        from application.maintenance import initialize_maintenance
+
+        await initialize_maintenance()
         logger.info(
             "启动阶段完成: sqlite_migrations elapsed_ms=%.1f",
             (time.monotonic() - phase_started) * 1000,
@@ -356,6 +382,7 @@ def create_app() -> FastAPI:
     app.include_router(admin_state_router)
     app.include_router(volume_router)
     app.include_router(data_router)
+    app.include_router(admin_maintenance_router)
     app.include_router(git_router)
     app.include_router(robot_router)
 

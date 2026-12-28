@@ -22,6 +22,7 @@ __all__ = [
     "GitCredentialRow",
     "GiteeUrlHistoryRow",
     "HistoryRow",
+    "MaintenanceRow",
     "SchemaVersionRow",
 ]
 
@@ -176,6 +177,22 @@ class AdminUserRow(Base):
 
     #: 管理员用户 ID；管理员清单不参与鉴权或其他业务逻辑
     user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+
+
+class MaintenanceRow(Base):
+    """`maintenance` 时段维护规则。"""
+
+    __tablename__ = "maintenance"
+    __table_args__ = {"sqlite_autoincrement": True}
+
+    maintenance_id: Mapped[int] = mapped_column("id", Integer, primary_key=True, autoincrement=True)
+    maintenance_type: Mapped[str] = mapped_column("type", Text, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    template: Mapped[str] = mapped_column(Text, nullable=False)
+    scope: Mapped[int] = mapped_column(Integer, nullable=False)
+    announcement: Mapped[str] = mapped_column(
+        Text, nullable=False, default="", server_default=""
+    )
 
 
 class SchemaVersionRow(Base):

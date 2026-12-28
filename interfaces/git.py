@@ -242,7 +242,7 @@ async def submit_git_credential(
     request: GitCredentialSubmitRequest,
     operator_user_id: OperatorUserId,
 ) -> Response:
-    """提交码云凭证；响应不返回密码。"""
+    """提交码云凭证。"""
     await git_service.submit_git_credential(
         service_id,
         operator_user_id,

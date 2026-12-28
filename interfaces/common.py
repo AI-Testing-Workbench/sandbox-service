@@ -1,5 +1,5 @@
 """
-REST 接口公共模型与 OpenAPI 响应描述。
+REST 接口公共模型、维护公告及 OpenAPI 响应描述。
 """
 
 from __future__ import annotations
@@ -8,7 +8,9 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
+from application import maintenance
 from config import MAX_CONTAINER_EXPIRATION_HOURS, settings
+from domain.errors import AppError
 from domain.models import ContainerType
 
 __all__ = [
@@ -22,7 +24,15 @@ __all__ = [
     "ExpirationResponse",
     "api_responses",
     "admin_router_responses",
+    "block_if_maintenance",
 ]
+
+
+async def block_if_maintenance(user_id: str, api_range: str) -> None:
+    """按目标用户和 API 范围检查维护并返回公告。"""
+    announcement = await maintenance.check_maintenance(user_id, api_range)
+    if announcement is not None:
+        raise AppError(announcement, http_status=512, code="CL_MAINTENANCE")
 
 
 class ErrorResponse(BaseModel):

@@ -297,7 +297,7 @@ class OrphanContainerDeleteRequest(BaseModel):
 
 _POD_DELETE_SCHEMA_EXTRA: dict[str, Any] = {
     "examples": [
-        {"pod_names": ["3f2a9c1b-5d4e-4a6f-8b1c-2e7d9a0f4b3c-abcde"]}
+        {"pod_names": ["POD-ID"]}
     ]
 }
 

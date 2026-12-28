@@ -29,7 +29,7 @@ from interfaces.admin.schemas import (
     RenewSettingsResponse,
 )
 from interfaces.common_container_routes import register_container_action_routes
-from interfaces.common import admin_router_responses, api_responses
+from interfaces.common import admin_router_responses, api_responses, block_if_maintenance
 
 __all__ = [
     "router",
@@ -52,12 +52,13 @@ router = APIRouter(
     "",
     response_model=AdminCreateContainerResponse,
     status_code=200,
-    responses=api_responses("成功", 200, 400, 404, 409, 502),
+    responses=api_responses("成功", 200, 400, 404, 409, 502, 512),
 )
 async def create_container(request: AdminCreateContainerRequest) -> AdminCreateContainerResponse:
     """创建并启动云端沙箱，包含供管理员使用的完整字段。"""
     if request.from_ and request.replace:
         raise InvalidArgumentError("不能同时使用 from 与 replace 字段")
+    await block_if_maintenance(request.user_id, "admin_create")
 
     full_name = (
         image_service.normalize_full_name(request.image)

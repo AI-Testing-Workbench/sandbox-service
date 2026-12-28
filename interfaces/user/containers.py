@@ -18,7 +18,7 @@ from application.testagent_sessions import get_session_counts
 from domain.models import ContainerType
 from domain.models import add_hours_to_iso
 from interfaces.common_container_routes import register_container_action_routes
-from interfaces.common import api_responses
+from interfaces.common import api_responses, block_if_maintenance
 from interfaces.user.schemas import (
     ContainerIdsResponse,
     ContainerFilesItem,
@@ -63,10 +63,11 @@ def _to_status_response(view: container.ContainerStatusView) -> ContainerStatusR
     "",
     response_model=CreateContainerResponse,
     status_code=200,
-    responses=api_responses("成功", 200, 400, 403, 404, 409, 502),
+    responses=api_responses("成功", 200, 400, 403, 404, 409, 502, 512),
 )
 async def create_container(request: CreateContainerRequest) -> CreateContainerResponse:
     """创建并启动云端沙箱，固定使用管理员配置的镜像。"""
+    await block_if_maintenance(request.user_id, "user_create")
     created = await container.create_container(
         container.CreateContainerParams(
             user_id=request.user_id,
@@ -158,7 +159,7 @@ async def query_container_statuses(
     responses=api_responses("成功", 200, 400, 403, 502),
 )
 async def list_user_container_files(user_id: str) -> ContainerFilesResponse:
-    """查询指定用户的全部文件分享链接。此接口不做身份认证，返回结果包含敏感信息。"""
+    """查询指定用户的全部文件分享链接。"""
     views = await container.list_user_container_files(user_id)
     return ContainerFilesResponse(
         containers=[
