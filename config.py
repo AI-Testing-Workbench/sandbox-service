@@ -138,6 +138,10 @@ class Settings:
     container_default_cpu: float = 1.0
     #: 容器默认内存大小，单位 Gi；可由管理端 limit 配置覆盖
     container_default_memory: int = 1
+    #: 排队队列的总大小
+    waiting_queue_limit: int = 15
+    #: 排队队列中各用户的有效等待数目
+    waiting_queue_user_limit: int = 1
     #: FileBrowser 配置的基础地址；未配置时为 None
     filebrowser_url: Optional[str] = None
     #: FileBrowser 资源 API 地址；由基础地址规范化追加 /api
@@ -413,6 +417,8 @@ settings: Settings = Settings(
     container_npm_registry=_optional_url("PROXY_NPM_REGISTRY"),
     container_default_cpu=_float("CONTAINER_DEFAULT_CPU", 1.0, minimum=0.01),
     container_default_memory=_int("CONTAINER_DEFAULT_MEMORY", 1, minimum=1),
+    waiting_queue_limit=_int("WAITING_QUEUE_LIMIT", 15, minimum=1),
+    waiting_queue_user_limit=_int("WAITING_QUEUE_USER_LIMIT", 1, minimum=1),
     filebrowser_url=_filebrowser_url,
     filebrowser_api_url=_filebrowser_api_url if _filebrowser_enabled else None,
     filebrowser_api_key=_filebrowser_api_key,

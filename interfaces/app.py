@@ -27,6 +27,7 @@ from fastapi.responses import JSONResponse
 from config import settings
 from application.runtime_cache import runtime_cache
 from application.runtime_snapshot import RuntimeSnapshotStore
+from application.waiting_queue import waiting_queue
 from domain.errors import AppError
 from infra.db import dispose_db, init_db, session_scope
 from infra.repositories import ContainerRepository
@@ -41,7 +42,7 @@ from interfaces.robot import router as robot_router
 from interfaces.user.containers import router as user_container_router
 from interfaces.user.users import router as user_user_router
 from interfaces.volume import router as volume_router
-from scheduler.lifecycle import compensate, run_loop
+from scheduler.lifecycle import compensate, run_loop, run_waiting_queue_loop
 
 logger = logging.getLogger(__name__)
 
@@ -236,7 +237,11 @@ async def _initialize_service(app: FastAPI) -> None:
         phase_started = time.monotonic()
         active_rows, business_deleted_count = await _read_container_rows()
         snapshot_store: RuntimeSnapshotStore = app.state.runtime_snapshot_store
-        snapshot_report = await asyncio.to_thread(snapshot_store.restore, active_rows)
+        snapshot_report = await asyncio.to_thread(
+            snapshot_store.restore,
+            active_rows,
+            waiting_queue,
+        )
         logger.info(
             "启动快照对账: instance=%s active=%d business_deleted=%d found=%s "
             "valid=%s restored=%d discarded=%d stale_fields=%d reason=%s elapsed_ms=%.1f",
@@ -251,6 +256,8 @@ async def _initialize_service(app: FastAPI) -> None:
             snapshot_report.reason or "none",
             (time.monotonic() - phase_started) * 1000,
         )
+        if snapshot_report.reason == "consume_failed":
+            logger.error("运行快照无法安全移走或删除，本次未导入快照数据")
         if not _startup_is_active(app):
             return
 
@@ -277,6 +284,11 @@ async def _initialize_service(app: FastAPI) -> None:
             name="sandbox-scheduler",
         )
         app.state.scheduler_task = scheduler_task
+        waiting_queue_task = asyncio.create_task(
+            run_waiting_queue_loop(),
+            name="container-waiting-queue",
+        )
+        app.state.waiting_queue_task = waiting_queue_task
         readiness.blocker = None
         readiness.phase = "ready"
         logger.info(
@@ -311,6 +323,13 @@ async def _shutdown_service(app: FastAPI) -> None:
         if result and isinstance(result[0], Exception):
             logger.error("Scheduler 停止异常: %s", type(result[0]).__name__)
 
+    waiting_queue_task: asyncio.Task[None] | None = app.state.waiting_queue_task
+    if waiting_queue_task is not None and not waiting_queue_task.done():
+        waiting_queue_task.cancel()
+        result = await asyncio.gather(waiting_queue_task, return_exceptions=True)
+        if result and isinstance(result[0], Exception):
+            logger.error("创建等待队列调度停止异常: %s", type(result[0]).__name__)
+
     # noinspection broad-exception
     try:
         await runtime_cache.cancel_pending_refreshes()
@@ -329,7 +348,11 @@ async def _shutdown_service(app: FastAPI) -> None:
         if app.state.database_initialized:
             active_rows, _ = await _read_container_rows()
             snapshot_store: RuntimeSnapshotStore = app.state.runtime_snapshot_store
-            entry_count = await asyncio.to_thread(snapshot_store.save, active_rows)
+            entry_count = await asyncio.to_thread(
+                snapshot_store.save,
+                active_rows,
+                waiting_queue.export_snapshot(),
+            )
             logger.info(
                 "停机运行快照保存完成: instance=%s entries=%d",
                 settings.deployment_env,
@@ -353,6 +376,7 @@ def create_app() -> FastAPI:
         apps.state.readiness.blocker = None
         apps.state.initialization_task = None
         apps.state.scheduler_task = None
+        apps.state.waiting_queue_task = None
         apps.state.database_initialized = False
         initialization_task = asyncio.create_task(
             _initialize_service(apps),
@@ -372,6 +396,7 @@ def create_app() -> FastAPI:
     app.state.readiness = _ReadinessState()
     app.state.initialization_task = None
     app.state.scheduler_task = None
+    app.state.waiting_queue_task = None
     app.state.database_initialized = False
     app.state.runtime_snapshot_store = RuntimeSnapshotStore(settings.deployment_env)
     app.include_router(user_container_router)

@@ -18,7 +18,7 @@ from config import Constants
 from domain.models import ContainerStatus, get_public_git_fin_status, resolve_container_status
 from application.runtime_cache import CachedRuntimeStatus, RuntimeCache, runtime_cache
 
-_FORMAT_VERSION = 1
+_FORMAT_VERSION = 2
 _MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
 _MAX_SNAPSHOT_ENTRIES = 10_000
 _MAX_ID_LENGTH = 256
@@ -85,11 +85,11 @@ def _timestamp_to_monotonic(
         return None, True
     try:
         sampled_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        if sampled_at.tzinfo is None:
+            return None, True
+        age = (utc_now - sampled_at.astimezone(timezone.utc)).total_seconds()
+    except (ValueError, OverflowError):
         return None, True
-    if sampled_at.tzinfo is None:
-        return None, True
-    age = (utc_now - sampled_at.astimezone(timezone.utc)).total_seconds()
     if age < 0:
         return None, True
     return monotonic_now - age, False
@@ -135,24 +135,6 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 class RuntimeSnapshotStore:
     """Persist only validated runtime fields; database records remain authoritative."""
 
-    _HEADER_FIELDS = {"format_version", "instance_id", "generated_at", "entries"}
-    _ENTRY_FIELDS = {
-        "service_id",
-        "container_id",
-        "status",
-        "runtime_status",
-        "backend_state_available",
-        "started_at",
-        "endpoint",
-        "api_url",
-        "novnc_url",
-        "cpu_usage",
-        "memory_usage",
-        "status_sampled_at",
-        "endpoint_sampled_at",
-        "metrics_sampled_at",
-    }
-
     def __init__(
         self,
         instance_id: str,
@@ -166,7 +148,11 @@ class RuntimeSnapshotStore:
         self.path = path if path is not None else _default_snapshot_path(instance_id)
         self.cache = cache
 
-    def save(self, active_rows: list[Any]) -> int:
+    def save(
+        self,
+        active_rows: list[Any],
+        waiting_queue: Optional[list[dict[str, Any]]] = None,
+    ) -> int:
         """Atomically replace the instance file, preserving the previous file on error."""
         if self.path is None:
             return 0
@@ -224,6 +210,7 @@ class RuntimeSnapshotStore:
             "instance_id": self.instance_id,
             "generated_at": utc_now.isoformat(),
             "entries": entries,
+            "waiting_queue": waiting_queue or [],
         }
         payload = json.dumps(
             document,
@@ -265,23 +252,37 @@ class RuntimeSnapshotStore:
             raise
         return len(entries)
 
-    def restore(self, active_rows: list[Any]) -> SnapshotRestoreReport:
-        """Validate and reconcile a snapshot before seeding the in-process cache."""
-        for cached_container_id in self.cache.cached_container_ids():
-            self.cache.discard(cached_container_id)
+    def restore(
+        self,
+        active_rows: list[Any],
+        waiting_queue: Any = None,
+    ) -> SnapshotRestoreReport:
+        """校验并消费快照后，再将有效状态恢复到进程缓存。"""
         if self.path is None:
             return SnapshotRestoreReport(False, False, reason="memory_database")
-        if not self.path.exists():
-            return SnapshotRestoreReport(False, False, reason="missing")
+        consumed_path: Optional[Path] = None
+        entries: list[Any] = []
+        queue_entries: list[Any] = []
         try:
             if self.path.is_symlink():
                 raise ValueError("symlink")
-            file_stat = self.path.stat()
+            if not self.path.exists():
+                return SnapshotRestoreReport(False, False, reason="missing")
+            descriptor, consumed_name = tempfile.mkstemp(
+                prefix=f".{self.path.name}.consuming.", dir=self.path.parent
+            )
+            os.close(descriptor)
+            snapshot_path = Path(consumed_name)
+            consumed_path = snapshot_path
+            os.replace(self.path, snapshot_path)
+            if snapshot_path.is_symlink():
+                raise ValueError("symlink")
+            file_stat = snapshot_path.stat()
             if file_stat.st_size > _MAX_SNAPSHOT_BYTES:
                 raise ValueError("oversized")
             if os.name != "nt" and stat.S_IMODE(file_stat.st_mode) & 0o077:
                 raise ValueError("permissions")
-            raw = self.path.read_bytes()
+            raw = snapshot_path.read_bytes()
             if len(raw) > _MAX_SNAPSHOT_BYTES:
                 raise ValueError("oversized")
             document = json.loads(
@@ -289,29 +290,37 @@ class RuntimeSnapshotStore:
                 parse_constant=_reject_json_constant,
                 object_pairs_hook=_unique_object,
             )
-            if not isinstance(document, dict) or set(document) != self._HEADER_FIELDS:
+            if not isinstance(document, dict):
                 raise ValueError("header")
-            if type(document["format_version"]) is not int or document["format_version"] != _FORMAT_VERSION:
-                raise ValueError("format_version")
-            if document["instance_id"] != self.instance_id:
+            if document.get("instance_id") != self.instance_id:
                 raise ValueError("instance_mismatch")
-            generated_at = document["generated_at"]
-            if not isinstance(generated_at, str) or len(generated_at) > _MAX_TIMESTAMP_LENGTH:
-                raise ValueError("generated_at")
-            generated_time = datetime.fromisoformat(generated_at.replace("Z", "+00:00"))
-            if generated_time.tzinfo is None or generated_time.astimezone(timezone.utc) > _utc_now():
-                raise ValueError("future_generation_time")
-            entries = document["entries"]
+            entries = document.get("entries", [])
             if not isinstance(entries, list) or len(entries) > _MAX_SNAPSHOT_ENTRIES:
-                raise ValueError("entries")
+                entries = []
+            queue_entries = document.get("waiting_queue", [])
+            if not isinstance(queue_entries, list) or len(queue_entries) > _MAX_SNAPSHOT_ENTRIES:
+                queue_entries = []
+            snapshot_path.unlink()
+            consumed_path = None
         except json.JSONDecodeError:
             return SnapshotRestoreReport(True, False, discarded=0, reason="invalid_json")
         except UnicodeError:
             return SnapshotRestoreReport(True, False, discarded=0, reason="invalid_encoding")
         except OSError:
-            return SnapshotRestoreReport(True, False, discarded=0, reason="unreadable")
+            return SnapshotRestoreReport(True, False, discarded=0, reason="consume_failed")
         except (ValueError, TypeError) as exc:
             return SnapshotRestoreReport(True, False, discarded=0, reason=str(exc)[:40])
+        finally:
+            if consumed_path is not None:
+                try:
+                    consumed_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        for cached_container_id in self.cache.cached_container_ids():
+            self.cache.discard(cached_container_id)
+        if waiting_queue is not None:
+            waiting_queue.restore_snapshot(queue_entries)
 
         active_by_service = {
             row.service_id: row
@@ -327,7 +336,7 @@ class RuntimeSnapshotStore:
         seen_containers: set[str] = set()
         for entry in entries:
             try:
-                if not isinstance(entry, dict) or set(entry) != self._ENTRY_FIELDS:
+                if not isinstance(entry, dict):
                     raise ValueError("entry_shape")
                 service_id = _safe_text(entry["service_id"], limit=_MAX_ID_LENGTH)
                 container_id = _safe_text(entry["container_id"], limit=_MAX_ID_LENGTH)
@@ -340,35 +349,42 @@ class RuntimeSnapshotStore:
                     raise ValueError("stale_backend")
 
                 saved_status = ContainerStatus(entry["status"])
-                runtime_status_raw = entry["runtime_status"]
-                runtime_status = (
-                    ContainerStatus(runtime_status_raw)
-                    if runtime_status_raw is not None
-                    else None
-                )
+                try:
+                    runtime_status_raw = entry.get("runtime_status")
+                    runtime_status = (
+                        ContainerStatus(runtime_status_raw)
+                        if runtime_status_raw is not None
+                        else None
+                    )
+                except (ValueError, TypeError):
+                    runtime_status = None
                 backend_state_available = entry["backend_state_available"]
                 if not isinstance(backend_state_available, bool):
                     raise ValueError("backend_state_available")
-                started_at = _safe_text(entry["started_at"], limit=_MAX_TIMESTAMP_LENGTH)
-                endpoint = _safe_endpoint(entry["endpoint"])
-                api_url = _safe_endpoint(entry["api_url"])
-                novnc_url = _safe_endpoint(entry["novnc_url"])
-                cpu_usage = self._number(entry["cpu_usage"])
-                memory_usage = self._number(entry["memory_usage"])
+                started_at = self._optional_field(
+                    entry,
+                    "started_at",
+                    lambda value: _safe_text(value, limit=_MAX_TIMESTAMP_LENGTH),
+                )
+                endpoint = self._optional_field(entry, "endpoint", _safe_endpoint)
+                api_url = self._optional_field(entry, "api_url", _safe_endpoint)
+                novnc_url = self._optional_field(entry, "novnc_url", _safe_endpoint)
+                cpu_usage = self._optional_field(entry, "cpu_usage", self._number)
+                memory_usage = self._optional_field(entry, "memory_usage", self._number)
                 status_sampled_at, stale = _timestamp_to_monotonic(
-                    entry["status_sampled_at"],
+                    entry.get("status_sampled_at"),
                     monotonic_now=monotonic_now,
                     utc_now=utc_now,
                 )
                 stale_fields += int(stale)
                 endpoint_sampled_at, stale = _timestamp_to_monotonic(
-                    entry["endpoint_sampled_at"],
+                    entry.get("endpoint_sampled_at"),
                     monotonic_now=monotonic_now,
                     utc_now=utc_now,
                 )
                 stale_fields += int(stale)
                 metrics_sampled_at, stale = _timestamp_to_monotonic(
-                    entry["metrics_sampled_at"],
+                    entry.get("metrics_sampled_at"),
                     monotonic_now=monotonic_now,
                     utc_now=utc_now,
                 )
@@ -394,7 +410,7 @@ class RuntimeSnapshotStore:
                     endpoint_sampled_at=endpoint_sampled_at,
                     backend_state_available=backend_state_available,
                 )
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, KeyError, OverflowError):
                 discarded += 1
                 continue
 
@@ -404,6 +420,13 @@ class RuntimeSnapshotStore:
             restored += 1
 
         return SnapshotRestoreReport(True, True, restored, discarded, stale_fields)
+
+    @staticmethod
+    def _optional_field(entry: dict[str, Any], name: str, validator: Any) -> Any:
+        try:
+            return validator(entry.get(name))
+        except (ValueError, TypeError, OverflowError):
+            return None
 
     @staticmethod
     def _number(value: object) -> Optional[float]:

@@ -45,6 +45,7 @@ from application.runtime_cache import (
     CachedRuntimeStatus,
     runtime_cache,
 )
+from application.waiting_queue import waiting_queue
 from application.volume_copy import (
     copy_service_volumes_best_effort,
     restore_volume_directories_best_effort,
@@ -134,6 +135,11 @@ __all__ = [
     "fetch_runtime_snapshot",
     "get_container_logs",
     "create_container",
+    "validate_create_container",
+    "enqueue_waiting_container",
+    "create_params_to_queue_payload",
+    "create_params_from_queue_payload",
+    "has_global_creation_capacity",
     "replace_container",
     "get_opensandbox_client",
     "get_filebrowser_client",
@@ -848,6 +854,19 @@ class _ContainerReplacementPlan:
 
 
 @dataclass(frozen=True)
+class _PreparedCreate:
+    params: CreateContainerParams
+    source_user_id: str
+    resource_limits: dict[str, str]
+    resource_requests: dict[str, str]
+    gitee_url: str
+    gitee_user: str
+    gitee_repository: str
+    expiration_hours: int
+    image: str
+
+
+@dataclass(frozen=True)
 class ContainerStatusView:
     container_id: str
     service_id: str
@@ -1059,11 +1078,15 @@ class _RetryableSandboxCreateError(Exception):
 
 
 # noinspection broad-exception
-async def create_container(params: CreateContainerParams) -> CreatedContainer:
-    """Create a new container with bounded retries for backend create failures."""
+async def create_container(
+    params: CreateContainerParams,
+    *,
+    service_id: Optional[str] = None,
+) -> CreatedContainer:
+    """创建容器；后端创建失败时按既有上限重试。"""
     for attempt in range(3):
         try:
-            return await _create_container_once(params)
+            return await _create_container_once(params, service_id=service_id)
         except _RetryableSandboxCreateError as failure:
             if attempt == 2:
                 logger.warning("OpenSandbox 创建失败，已耗尽 3 次尝试: user_id=%s", params.user_id)
@@ -1077,25 +1100,66 @@ async def create_container(params: CreateContainerParams) -> CreatedContainer:
     raise AssertionError("unreachable")
 
 
-async def _create_container_once(params: CreateContainerParams) -> CreatedContainer:
-    """创建并自动启动容器（v4 §11.1）。
+async def validate_create_container(params: CreateContainerParams) -> None:
+    """使用真实创建流程相同的无副作用预检校验参数。"""
+    await _prepare_create(params)
 
-    - 镜像：`params.image` 为空则使用**该容器类型**的默认镜像；默认镜像未配置抛 400 语义错误。
-    - 创建限制（模式 / 数量）在此校验，白名单用户跳过全部；并发通过进程互斥 + SQLite 单写者保证。
-    - 容器名：随机字符串（仅表示容器本身，不承载业务信息）；SSH 端口固定 2222；
-      环境变量注入 `TESTAGENT_CLOUD_SERVICE_USER` /
-      `TESTAGENT_CLOUD_SERVICE_ID` / `TESTAGENT_CLOUD_SERVICE_URL` /
-      `TESTAGENT_CLOUD_TYPE` /
-      `TESTAGENT_CLOUD_GITEE_USER` / `TESTAGENT_CLOUD_GITEE_REPOSITORY` /
-      `TESTAGENT_CLOUD_GITEE_BRANCH`（为空也注入空值）
-      及 `TESTAGENT_CLOUD_AUTHORIZE_GENERAL_ACCOUNT`（true/false），并注入
-      `PIP_INDEX_URL` / `NPM_CONFIG_REGISTRY` 代理源；CPU / 内存可选覆盖默认资源限制。
-      OpenSandbox metadata 额外注入当前实例的来源标记与
-      `container-type=<type>`、`testagent-cloud-type=<type>`（类型识别）。
-    - 类型：`testagent_cloud` 只起 SSH；
-      `testagent_cloud_chrome` 与 `autotest_cloud` 额外注入
-      `TESTAGENT_ENABLE_CHROME=1` 并提供 noVNC endpoint。TestAgent 两种类型共用默认镜像。
-    """
+
+async def enqueue_waiting_container(
+    params: CreateContainerParams,
+    service_id: str,
+) -> None:
+    """复用创建参数校验，并在目标用户创建锁内原子入队。"""
+    await validate_create_container(params)
+    async with _user_creation_locks.hold(params.user_id):
+        waiting_queue.enqueue(
+            params.user_id,
+            service_id,
+            create_params_to_queue_payload(params),
+            tuple(sorted(params.explicit_fields)),
+        )
+
+
+def create_params_to_queue_payload(params: CreateContainerParams) -> dict[str, Any]:
+    """将类型化创建参数转换为可写入快照的 JSON 数据。"""
+    from dataclasses import asdict
+
+    payload = asdict(params)
+    payload["explicit_fields"] = sorted(params.explicit_fields)
+    payload["container_type"] = params.container_type.value
+    return payload
+
+
+def create_params_from_queue_payload(
+    payload: dict[str, Any],
+    explicit_fields: tuple[str, ...],
+) -> CreateContainerParams:
+    """从队列快照项还原类型化创建参数。"""
+    values = dict(payload)
+    values.pop("explicit_fields", None)
+    values["container_type"] = ContainerType(values["container_type"])
+    values["explicit_fields"] = frozenset(explicit_fields)
+    return CreateContainerParams(**values)
+
+
+async def has_global_creation_capacity() -> bool:
+    """按普通全局配额口径检查余量，不为队列预留配额。"""
+    limit = await _cfg_count_limit()
+    if limit <= 0:
+        return True
+    async with _creation_reservation_lock:
+        async with session_scope() as session:
+            repo = ContainerRepository(session)
+            for reservation_id, entry in tuple(_creation_reservations.items()):
+                if entry.pending_container_id is not None:
+                    await repo.get(entry.pending_container_id)
+                    _creation_reservations.pop(reservation_id, None)
+            active = await repo.count_active_quota_containers()
+            return active + len(_creation_reservations) < limit
+
+
+async def _prepare_create(params: CreateContainerParams) -> _PreparedCreate:
+    """解析来源并校验创建参数，不预留配额或修改状态。"""
     _validate_required(params, validate_gitee=not params.source_service_id)
     source_user_id = params.user_id
     if params.source_service_id:
@@ -1135,19 +1199,63 @@ async def _create_container_once(params: CreateContainerParams) -> CreatedContai
     gitee_url = _normalise_optional_gitee_value(params.gitee_url)
     gitee_user = _normalise_optional_gitee_value(params.gitee_user)
     gitee_repository = _normalise_optional_gitee_value(params.gitee_repository)
-    # 未指定时长时，使用创建后自动业务删除的默认有效时长。
-    expiration_hours = params.expiration_hours if params.expiration_hours is not None \
+    expiration_hours = (
+        params.expiration_hours
+        if params.expiration_hours is not None
         else settings.container_default_expiration_hours
+    )
     _validate_expiration_hours(expiration_hours)
     image = await _resolve_image(params)
     if not await image_service.check_image_pushed(image):
         if not params.image:
-            raise DefaultImageNotConfiguredError(
-                "默认镜像未推送"
-            )
-        raise InvalidArgumentError(
-            "镜像尚未推送"
-        )
+            raise DefaultImageNotConfiguredError("默认镜像未推送")
+        raise InvalidArgumentError("镜像尚未推送")
+    return _PreparedCreate(
+        params=params,
+        source_user_id=source_user_id,
+        resource_limits=resource_limits,
+        resource_requests=resource_requests,
+        gitee_url=gitee_url,
+        gitee_user=gitee_user,
+        gitee_repository=gitee_repository,
+        expiration_hours=expiration_hours,
+        image=image,
+    )
+
+
+async def _create_container_once(
+    params: CreateContainerParams,
+    *,
+    service_id: Optional[str] = None,
+) -> CreatedContainer:
+    """创建并自动启动容器（v4 §11.1）。
+
+    - 镜像：`params.image` 为空则使用**该容器类型**的默认镜像；默认镜像未配置抛 400 语义错误。
+    - 创建限制（模式 / 数量）在此校验，白名单用户跳过全部；并发通过进程互斥 + SQLite 单写者保证。
+    - 容器名：随机字符串（仅表示容器本身，不承载业务信息）；SSH 端口固定 2222；
+      环境变量注入 `TESTAGENT_CLOUD_SERVICE_USER` /
+      `TESTAGENT_CLOUD_SERVICE_ID` / `TESTAGENT_CLOUD_SERVICE_URL` /
+      `TESTAGENT_CLOUD_TYPE` /
+      `TESTAGENT_CLOUD_GITEE_USER` / `TESTAGENT_CLOUD_GITEE_REPOSITORY` /
+      `TESTAGENT_CLOUD_GITEE_BRANCH`（为空也注入空值）
+      及 `TESTAGENT_CLOUD_AUTHORIZE_GENERAL_ACCOUNT`（true/false），并注入
+      `PIP_INDEX_URL` / `NPM_CONFIG_REGISTRY` 代理源；CPU / 内存可选覆盖默认资源限制。
+      OpenSandbox metadata 额外注入当前实例的来源标记与
+      `container-type=<type>`、`testagent-cloud-type=<type>`（类型识别）。
+    - 类型：`testagent_cloud` 只起 SSH；
+      `testagent_cloud_chrome` 与 `autotest_cloud` 额外注入
+      `TESTAGENT_ENABLE_CHROME=1` 并提供 noVNC endpoint。TestAgent 两种类型共用默认镜像。
+    """
+    prepared = await _prepare_create(params)
+    params = prepared.params
+    source_user_id = prepared.source_user_id
+    resource_limits = prepared.resource_limits
+    resource_requests = prepared.resource_requests
+    gitee_url = prepared.gitee_url
+    gitee_user = prepared.gitee_user
+    gitee_repository = prepared.gitee_repository
+    expiration_hours = prepared.expiration_hours
+    image = prepared.image
     async with _creation_admission(
         params.user_id,
         gitee_user,
@@ -1157,6 +1265,7 @@ async def _create_container_once(params: CreateContainerParams) -> CreatedContai
 
         git_session = get_git_session_store().create_session(
             params.user_id,
+            service_id=service_id,
             wait_for_container=True,
             skip_git=params.skip_git,
         )
@@ -2055,6 +2164,7 @@ async def _creation_admission(
 ) -> AsyncIterator[_CreationQuotaReservation]:
     """Serialize a user's create, then claim capacity and quota atomically."""
     async with _user_creation_locks.hold(user_id):
+        waiting_queue.cancel_waiting_user(user_id)
         async with _backend_creation_capacity:
             reservation = _CreationQuotaReservation(None)
             try:
@@ -2085,6 +2195,7 @@ async def _backend_creation_admission(
         yield
         return
     async with _user_creation_locks.hold(user_id):
+        waiting_queue.cancel_waiting_user(user_id)
         async with _backend_creation_capacity:
             yield
 

@@ -31,6 +31,11 @@ services:
       # 全部容器默认内存限制，单位为 Gi
       TA_SS_CONTAINER_DEFAULT_MEMORY: 1
 
+      # 排队队列的总大小
+      TA_SS_WAITING_QUEUE_LIMIT: 15
+      # 排队队列中各用户的有效等待数目
+      TA_SS_WAITING_QUEUE_USER_LIMIT: 1
+
       # 容器内 PIP 包代理源，留空表示不设置
       TA_SS_PROXY_PIP_INDEX_URL:
       # 容器内 NPM 包代理源，留空表示不设置

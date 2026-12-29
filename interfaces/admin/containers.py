@@ -11,7 +11,8 @@ from fastapi.responses import PlainTextResponse
 
 from application import container as container_service
 from application import image as image_service
-from domain.errors import InvalidArgumentError
+from application.waiting_queue import waiting_queue
+from domain.errors import BusinessConflictError, ContainerNotFoundError, InvalidArgumentError
 from interfaces.admin.auth import require_admin_access
 from interfaces.admin.schemas import (
     AdminContainerListResponse,
@@ -27,6 +28,8 @@ from interfaces.admin.schemas import (
     PodDeleteRequest,
     RenewSettingsRequest,
     RenewSettingsResponse,
+    WaitingQueueAdminItem,
+    WaitingQueueDeleteRequest,
 )
 from interfaces.common_container_routes import register_container_action_routes
 from interfaces.common import admin_router_responses, api_responses, block_if_maintenance
@@ -117,7 +120,39 @@ async def list_containers() -> AdminContainerListResponse:
     )
 
 
-# 静态 limit 路径必须声明在动态 service_id 路径之前。
+@router.get(
+    "/queue",
+    response_model=list[WaitingQueueAdminItem],
+    responses=api_responses("成功", 200),
+)
+async def list_waiting_queue() -> list[WaitingQueueAdminItem]:
+    """查询全部创建排队队列请求。"""
+    return [
+        WaitingQueueAdminItem(
+            user_id=item.user_id,
+            service_id=item.service_id,
+            processing=item.processing,
+        )
+        for item in waiting_queue.list_all()
+    ]
+
+
+@router.post(
+    "/queue/delete",
+    status_code=204,
+    responses=api_responses("成功 (无内容)", 204, 404, 409),
+)
+async def delete_waiting_queue_item(request: WaitingQueueDeleteRequest) -> Response:
+    """取消指定的排队队列请求。"""
+    result = waiting_queue.cancel_one(request.service_id)
+    if result == "not_found":
+        raise ContainerNotFoundError("排队队列请求不存在")
+    if result == "processing":
+        raise BusinessConflictError("处理中的排队队列请求不能被取消", code="waiting_queue_processing")
+    return Response(status_code=204)
+
+
+# 静态路径必须声明在动态 service_id 路径之前。
 @router.get(
     "/limit",
     response_model=ContainerLimitResponse,

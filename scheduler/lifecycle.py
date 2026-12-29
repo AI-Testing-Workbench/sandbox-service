@@ -33,6 +33,7 @@ from application.runtime_cache import (
 )
 from application.testagent_auth import fill_missing_api_tokens
 from application.testagent_sessions import SessionCounts, get_session_counts
+from application.waiting_queue import WaitingQueueItem, waiting_queue
 from domain.errors import (
     ContainerNotFoundError,
     TestAgentAuthFailedError,
@@ -67,6 +68,7 @@ __all__ = [
     "compensate",
     "run_cycle",
     "run_loop",
+    "run_waiting_queue_loop",
     "CachedRuntimeStatus",
     "mark_container_stop_requested",
     "mark_container_stopped",
@@ -1500,3 +1502,76 @@ async def run_loop(*, startup_already_compensated: bool = False) -> None:
     while True:
         await asyncio.sleep(interval)
         await run_cycle()
+
+
+async def _run_waiting_queue_item(item: WaitingQueueItem) -> None:
+    """执行一个已领取的队列请求；结束时只按自身服务 ID 移除队列项。"""
+    cancelled = False
+    # noinspection broad-exception
+    try:
+        params = _container.create_params_from_queue_payload(
+            item.payload,
+            item.explicit_fields,
+        )
+        await _container.create_container(params, service_id=item.service_id)
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            "创建等待队列请求失败并移除: user_id=%s service_id=%s",
+            item.user_id,
+            item.service_id,
+        )
+    finally:
+        if not cancelled:
+            waiting_queue.remove(item.service_id)
+
+
+async def _dispatch_waiting_queue_head(tasks: set[asyncio.Task[None]]) -> None:
+    """检查队首，并在满足调度条件时启动创建任务。"""
+    from application.maintenance import check_maintenance
+
+    item = waiting_queue.peek()
+    if item is not None and item.processing:
+        if waiting_queue.expire_processing_head():
+            logger.warning(
+                "创建等待队列处理中请求超时移除（创建调用不取消）: service_id=%s",
+                item.service_id,
+            )
+        return
+    if item is None:
+        return
+
+    maintenance = await check_maintenance(item.user_id, "user_create")
+    if maintenance is not None or not await _container.has_global_creation_capacity():
+        return
+    claimed = waiting_queue.claim_head(item.service_id)
+    if claimed is None:
+        return
+    task = asyncio.create_task(
+        _run_waiting_queue_item(claimed),
+        name=f"waiting-create-{claimed.service_id}",
+    )
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+
+
+async def run_waiting_queue_loop() -> None:
+    """独立调度循环，每五秒检查一次严格 FIFO 队首。"""
+    tasks: set[asyncio.Task[None]] = set()
+    try:
+        while True:
+            # noinspection broad-exception
+            try:
+                await _dispatch_waiting_queue_head(tasks)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 瞬时读取故障不得导致队首被移除。
+                logger.exception("处理创建等待队列队首失败，将在下一周期重试")
+            await asyncio.sleep(5)
+    finally:
+        for task in tuple(tasks):
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)

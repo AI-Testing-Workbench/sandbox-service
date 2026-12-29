@@ -46,6 +46,8 @@ __all__ = [
     "ContainerLimitResponse",
     "RenewSettingsRequest",
     "RenewSettingsResponse",
+    "WaitingQueueAdminItem",
+    "WaitingQueueDeleteRequest",
 ]
 
 
@@ -375,3 +377,17 @@ class RenewSettingsResponse(BaseModel):
 
     renew_time: int = Field(description="自动续期时长，单位为小时")
     renew_max: int = Field(description="自动续期最大次数")
+
+
+class WaitingQueueAdminItem(BaseModel):
+    """查询排队队列请求响应。"""
+    user_id: str = Field(description="用户 ID")
+    service_id: str = Field(description="云端沙箱服务 ID")
+    processing: bool = Field(description="是否正在处理请求")
+
+
+class WaitingQueueDeleteRequest(BaseModel):
+    """取消排队队列响应。"""
+    model_config = ConfigDict(extra="forbid")
+
+    service_id: str = Field(min_length=1, description="云端沙箱服务 ID")

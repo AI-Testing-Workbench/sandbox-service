@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from domain.models import ContainerType
 from interfaces.common import (
@@ -21,6 +21,10 @@ from interfaces.common import (
 __all__ = [
     "CreateContainerRequest",
     "CreateContainerResponse",
+    "WaitingQueueCreateResponse",
+    "WaitingQueueUserItem",
+    "WaitingQueueDeleteRequest",
+    "WaitingQueueDeleteResponse",
     "ContainerStatusResponse",
     "ContainerStatusListResponse",
     "ContainerIdsResponse",
@@ -93,6 +97,26 @@ class CreateContainerResponse(BaseModel):
     auto_test_id: str | None = Field(description="自动化跑批 auto_test_id")
     source_business_id: str | None = Field(description="自动化跑批 source_business_id")
     task_type: int | None = Field(description="自动化跑批 task_type")
+
+
+class WaitingQueueCreateResponse(BaseModel):
+    service_id: str = Field(description="云端沙箱服务 ID")
+
+
+class WaitingQueueUserItem(BaseModel):
+    service_id: str = Field(description="云端沙箱服务 ID")
+    waiting_ahead: int = Field(description="前方的排队数目")
+
+
+class WaitingQueueDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: str = Field(min_length=1, description="用户 ID")
+    max_count: StrictInt = Field(gt=0, description="待取消的数目")
+
+
+class WaitingQueueDeleteResponse(BaseModel):
+    deleted_count: int = Field(description="实际取消的数目")
 
 
 class ContainerStatusResponse(ContainerRuntimeResponse):

@@ -10,10 +10,14 @@
 from __future__ import annotations
 
 from typing import Optional
+from uuid import uuid4
 
 from fastapi import APIRouter
 
 from application import container
+from application.blacklist import ensure_user_not_blacklisted
+from application.waiting_queue import WaitingQueueError, waiting_queue
+from domain.errors import BusinessConflictError, InvalidArgumentError
 from application.testagent_sessions import get_session_counts
 from domain.models import ContainerType
 from domain.models import add_hours_to_iso
@@ -28,6 +32,10 @@ from interfaces.user.schemas import (
     CreateContainerRequest,
     CreateContainerResponse,
     SessionCountResponse,
+    WaitingQueueCreateResponse,
+    WaitingQueueDeleteRequest,
+    WaitingQueueDeleteResponse,
+    WaitingQueueUserItem,
 )
 
 router = APIRouter(prefix="/user/containers", tags=["用户 API"])
@@ -68,25 +76,7 @@ def _to_status_response(view: container.ContainerStatusView) -> ContainerStatusR
 async def create_container(request: CreateContainerRequest) -> CreateContainerResponse:
     """创建并启动云端沙箱，固定使用管理员配置的镜像。"""
     await block_if_maintenance(request.user_id, "user_create")
-    created = await container.create_container(
-        container.CreateContainerParams(
-            user_id=request.user_id,
-            source_service_id=request.from_,
-            skip_git=request.skip_git,
-            enable_testagent_auto_start=request.enable_testagent_auto_start,
-            explicit_fields=frozenset(request.model_fields_set),
-            container_type=request.type,
-            gitee_url=request.gitee_url,
-            gitee_user=request.gitee_user,
-            gitee_repository=request.gitee_repository,
-            gitee_branch=request.gitee_branch,
-            auto_test_id=request.auto_test_id,
-            source_business_id=request.source_business_id,
-            task_type=request.task_type,
-            image=None,
-            authorize_general_account=request.authorize_general_account,
-        )
-    )
+    created = await container.create_container(_create_params(request))
     # 创建成功后实时查询一次端点与启动时间，查询失败按外部依赖错误返回。
     view = await container.get_status(created.service_id)
     return CreateContainerResponse(
@@ -103,6 +93,79 @@ async def create_container(request: CreateContainerRequest) -> CreateContainerRe
         auto_test_id=view.auto_test_id,
         source_business_id=view.source_business_id,
         task_type=view.task_type,
+    )
+
+
+@router.post(
+    "/queue",
+    response_model=WaitingQueueCreateResponse,
+    status_code=200,
+    responses=api_responses("成功", 200, 400, 403, 404, 409, 502),
+)
+async def enqueue_container(request: CreateContainerRequest) -> WaitingQueueCreateResponse:
+    """提交用户的排队队列请求。"""
+    params = _create_params(request)
+    service_id = str(uuid4())
+    try:
+        await container.enqueue_waiting_container(params, service_id)
+    except WaitingQueueError as exc:
+        if exc.code == "invalid_argument":
+            raise InvalidArgumentError(exc.message) from exc
+        raise BusinessConflictError(exc.message, code=exc.code) from exc
+    return WaitingQueueCreateResponse(service_id=service_id)
+
+
+@router.get(
+    "/queue",
+    response_model=list[WaitingQueueUserItem],
+    responses=api_responses("成功", 200, 400, 403),
+)
+async def list_user_waiting_queue(user_id: str) -> list[WaitingQueueUserItem]:
+    """查询指定用户的排队队列请求。"""
+    if not user_id or not user_id.strip():
+        raise InvalidArgumentError("用户 ID 不能为空")
+    ensure_user_not_blacklisted(user_id)
+    return [
+        WaitingQueueUserItem(service_id=item.service_id, waiting_ahead=ahead)
+        for item, ahead in waiting_queue.list_user(user_id)
+    ]
+
+
+@router.post(
+    "/queue/delete",
+    response_model=WaitingQueueDeleteResponse,
+    status_code=200,
+    responses=api_responses("成功", 200, 400, 403),
+)
+async def delete_user_waiting_queue(
+    request: WaitingQueueDeleteRequest,
+) -> WaitingQueueDeleteResponse:
+    """取消指定用户的排队队列请求。"""
+    if not request.user_id.strip():
+        raise InvalidArgumentError("用户 ID 不能为空")
+    ensure_user_not_blacklisted(request.user_id)
+    return WaitingQueueDeleteResponse(
+        deleted_count=waiting_queue.cancel_user(request.user_id, request.max_count)
+    )
+
+
+def _create_params(request: CreateContainerRequest) -> container.CreateContainerParams:
+    return container.CreateContainerParams(
+        user_id=request.user_id,
+        source_service_id=request.from_,
+        skip_git=request.skip_git,
+        enable_testagent_auto_start=request.enable_testagent_auto_start,
+        explicit_fields=frozenset(request.model_fields_set),
+        container_type=request.type,
+        gitee_url=request.gitee_url,
+        gitee_user=request.gitee_user,
+        gitee_repository=request.gitee_repository,
+        gitee_branch=request.gitee_branch,
+        auto_test_id=request.auto_test_id,
+        source_business_id=request.source_business_id,
+        task_type=request.task_type,
+        image=None,
+        authorize_general_account=request.authorize_general_account,
     )
 
 
