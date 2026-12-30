@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import logging
+import shlex
 import unicodedata
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
@@ -493,6 +494,10 @@ class OpenSandboxClient:
         from opensandbox.models.execd import ExecutionHandlers, OutputMessage, RunCommandOpts
 
         repository_path = f"/app/{repository_name}"
+        # 旧版 execd 要求 command；用 shlex.join 保证仓库路径始终是单个字面参数。
+        git_args = [
+            "git", "-c", "core.fsmonitor=false", "--no-optional-locks", "-C", repository_path,
+        ]
         sandbox_service = None
         command_service = None
         try:
@@ -511,16 +516,7 @@ class OpenSandboxClient:
             opts = RunCommandOpts(timeout=timedelta(seconds=5))
             root_result = await asyncio.wait_for(
                 command_service.run(
-                    [
-                        "git",
-                        "-c",
-                        "core.fsmonitor=false",
-                        "--no-optional-locks",
-                        "-C",
-                        repository_path,
-                        "rev-parse",
-                        "--show-toplevel",
-                    ],
+                    shlex.join([*git_args, "rev-parse", "--show-toplevel"]),
                     opts=opts,
                 ),
                 timeout=7.0,
@@ -545,17 +541,9 @@ class OpenSandboxClient:
             try:
                 status_result = await asyncio.wait_for(
                     command_service.run(
-                        [
-                            "git",
-                            "-c",
-                            "core.fsmonitor=false",
-                            "--no-optional-locks",
-                            "-C",
-                            repository_path,
-                            "status",
-                            "--porcelain",
-                            "--untracked-files=normal",
-                        ],
+                        shlex.join(
+                            [*git_args, "status", "--porcelain", "--untracked-files=normal"]
+                        ),
                         opts=opts,
                         handlers=ExecutionHandlers(
                             on_stdout=capture_status,
@@ -573,17 +561,7 @@ class OpenSandboxClient:
 
             ahead_result = await asyncio.wait_for(
                 command_service.run(
-                    [
-                        "git",
-                        "-c",
-                        "core.fsmonitor=false",
-                        "--no-optional-locks",
-                        "-C",
-                        repository_path,
-                        "rev-list",
-                        "--count",
-                        "@{upstream}..HEAD",
-                    ],
+                    shlex.join([*git_args, "rev-list", "--count", "@{upstream}..HEAD"]),
                     opts=opts,
                 ),
                 timeout=7.0,
@@ -666,7 +644,9 @@ while True:
             command_service = factory.create_command_service(endpoint)
             execution = await asyncio.wait_for(
                 command_service.run(
-                    ["python3", "-c", probe, str(Constants.CONTAINER_SSH_PORT.value)],
+                    shlex.join(
+                        ["python3", "-c", probe, str(Constants.CONTAINER_SSH_PORT.value)]
+                    ),
                     opts=RunCommandOpts(
                         timeout=timedelta(seconds=_SSH_EXECD_REQUEST_TIMEOUT_SECONDS)
                     ),
