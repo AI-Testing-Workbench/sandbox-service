@@ -23,6 +23,7 @@ from application.git_sessions import (
     GitResource,
     get_git_session_store,
 )
+from application.gitee_validation import build_gitee_repository_url
 from domain.errors import (
     BusinessConflictError,
     ExternalDependencyError,
@@ -259,9 +260,10 @@ async def _report_git_status_unlocked(
                     ):
                         history_entry = (
                             container.user_id,
-                            (
-                                f"{container.gitee_url.rstrip('/')}/"
-                                f"{container.gitee_user}/{container.gitee_repository}"
+                            build_gitee_repository_url(
+                                container.gitee_url,
+                                container.gitee_user,
+                                container.gitee_repository,
                             ),
                             container.gitee_branch or "",
                         )

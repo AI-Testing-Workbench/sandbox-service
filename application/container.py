@@ -39,6 +39,11 @@ from application.blacklist import ensure_user_not_blacklisted
 from application import image as image_service
 from application.container_source import resolve_container_source
 from application.git_api import report_git_status
+from application.gitee_validation import (
+    normalise_git_branch,
+    normalise_gitee_name,
+    normalise_gitee_url,
+)
 from application.runtime_cache import (
     ENDPOINT_TTL_SECONDS,
     STATUS_TTL_SECONDS,
@@ -1194,6 +1199,15 @@ async def _prepare_create(params: CreateContainerParams) -> _PreparedCreate:
             container_type=source.container_type,
         )
         _validate_required(params)
+    else:
+        # 来源创建沿用历史绑定，只有新输入需要做格式校验和规范化。
+        params = replace(
+            params,
+            gitee_url=normalise_gitee_url(params.gitee_url),
+            gitee_user=normalise_gitee_name(params.gitee_user, repository=False),
+            gitee_repository=normalise_gitee_name(params.gitee_repository, repository=True),
+            gitee_branch=normalise_git_branch(params.gitee_branch),
+        )
     _validate_autotest_fields(params)
     resource_limits, resource_requests = await _resource_settings(params)
     gitee_url = _normalise_optional_gitee_value(params.gitee_url)
