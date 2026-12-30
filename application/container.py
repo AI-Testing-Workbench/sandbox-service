@@ -2123,7 +2123,10 @@ async def _check_creation_limits(
                     user_id=user_id,
                     container_type=container_type.value,
                 ) >= 1:
-                    raise LimitReachedError("当前不允许同一用户创建多个同类型云端沙箱")
+                    raise LimitReachedError(
+                        "当前不允许同一用户创建多个同类型云端沙箱",
+                        code="container_mode_limit_reached",
+                    )
             elif mode == "repository":
                 if await repo.count_active(
                     user_id=user_id,
@@ -2132,7 +2135,8 @@ async def _check_creation_limits(
                     container_type=container_type.value,
                 ) >= 1:
                     raise LimitReachedError(
-                        "当前不允许同一用户为单个仓库创建多个同类型云端沙箱"
+                        "当前不允许同一用户为单个仓库创建多个同类型云端沙箱",
+                        code="container_mode_limit_reached",
                     )
             else:
                 raise BusinessConflictError(f"不支持的创建限制模式: {mode}")
@@ -2140,11 +2144,15 @@ async def _check_creation_limits(
             limit = await _cfg_count_limit()
             reserved = len(_creation_reservations)
             if 0 < limit <= await repo.count_active_quota_containers() + reserved:
-                raise LimitReachedError("可用云端沙箱数量已达到上限")
-        except LimitReachedError:
+                raise LimitReachedError(
+                    "可用云端沙箱数量已达到上限",
+                    code="container_global_limit_reached",
+                )
+        except LimitReachedError as exc:
             if personal_limit is None:
                 raise
             if 0 < personal_limit <= await repo.count_active(user_id=user_id):
+                exc.code = "container_personal_limit_reached"
                 raise
             return None
 
